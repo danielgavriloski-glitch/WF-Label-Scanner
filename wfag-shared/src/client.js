@@ -11,19 +11,20 @@ const fmt=new Intl.DateTimeFormat('en-CA',{year:'numeric',month:'2-digit',day:'2
 const dateNow=()=>fmt.format(new Date());
 const hh=m=>(m<0?'−':'')+String(Math.floor(Math.abs(m)/60))+':'+String(Math.abs(m)%60).padStart(2,'0');
 async function api(path,method='GET',body){
+ if(typeof window.WFAG_RPC==='function')return window.WFAG_RPC(path,method,body);
  let r;try{r=await fetch('/api'+path,{method,cache:'no-store',credentials:'same-origin',...(body===undefined?{}:{headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})});}
  catch{throw Error('Нема интернет. Освежи ја страницата кога ќе се поврзеш.');}
  const d=await r.json().catch(()=>({}));if(!r.ok)throw Object.assign(Error(d.error||'Неуспешно барање.'),{status:r.status});return d;
 }
 const onclick=(id,fn)=>{$(id).onclick=wrap(fn);};
 const onsubmit=(id,fn)=>{$(id).onsubmit=wrap(fn);};
-const signIn=(token='')=>'/signin-with-chatgpt?return_to='+encodeURIComponent(token?'/?wfag-invite=1':'/');
 const field=(label,id,attrs='')=>'<label>'+label+'<input id="'+id+'" '+attrs+'></label>';
 function panel(title,body){main.innerHTML='<h1>'+title+'</h1>'+body;}
 function setupNav(){
- const items=user.role==='owner'?[['Роба',pickups],['Часови и извештаи',hours],['Известувања',events],['Споделен пристап',settings]]:user.role==='colleague'?[['Роба',pickups]]:[['Часови и извештаи',hours]];
+ const items=user.role==='owner'?[['Роба',pickups],['Часови и извештаи',hours],['Месечен извештај',monthly],['Известувања',events],['Споделен пристап',settings]]:user.role==='colleague'?[['Роба',pickups]]:[['Часови и извештаи',hours],['Примени извештаи',received]];
  nav.replaceChildren();
- for(const [name,fn] of items){const b=document.createElement('button');b.className='secondary';b.textContent=name;b.onclick=wrap(fn);nav.append(b);}
+ const signout=document.createElement('button');signout.textContent='Одјави се';signout.className='secondary';signout.onclick=wrap(async()=>{await api('/logout','POST',{});location.reload();});
+ for(const [name,fn] of items){const b=document.createElement('button');b.className='secondary';b.textContent=name;b.onclick=wrap(fn);nav.append(b);}nav.append(signout);
 }
 async function pickups(){
  const seq=++viewNumber,list=await api('/pickups');if(seq!==viewNumber)return;
@@ -43,8 +44,9 @@ function download(name,data,mime){const blob=new Blob([data],{type:mime}),u=URL.
 let fontData;
 async function makePdf(rows,from,to){
  if(!fontData){
-  const response=await fetch('/wfag-font.ttf');if(!response.ok)throw Error('PDF фонтот не се вчита.');
-  const bytes=new Uint8Array(await response.arrayBuffer());let raw='';for(let i=0;i<bytes.length;i+=4096)raw+=String.fromCharCode(...bytes.subarray(i,i+4096));fontData=btoa(raw);
+  if(window.WFAG_FONT_BASE64)fontData=window.WFAG_FONT_BASE64;
+  else { const response=await fetch('/wfag-font.ttf');if(!response.ok)throw Error('PDF фонтот не се вчита.');
+  const bytes=new Uint8Array(await response.arrayBuffer());let raw='';for(let i=0;i<bytes.length;i+=4096)raw+=String.fromCharCode(...bytes.subarray(i,i+4096));fontData=btoa(raw); }
  }
  const doc=new jsPDF({orientation:'landscape',unit:'mm',format:'a4'});doc.addFileToVFS('WFAG.ttf',fontData);doc.addFont('WFAG.ttf','WFAG','normal');doc.setFont('WFAG','normal');
  const page=()=>{doc.setFontSize(15);doc.text('WFAG · Извештај за работни часови',13,15);doc.setFontSize(10);doc.text(from+' до '+to,13,22);
@@ -87,21 +89,61 @@ async function settings(){
   msg('Префрлени се '+x.rows.length+' дневни записи и обработени '+x.pickups.length+' товари.');
  });
 }
+async function monthly(){
+ const seq=++viewNumber,[s,members]=await Promise.all([api('/reports/status'),api('/members')]);if(seq!==viewNumber)return;
+ const accountants=members.filter(x=>x.role==='accountant');
+ panel('Месечен извештај',`<section class="card"><p>${s.due?'Време е да го провериш месечниот извештај.':s.decision==='cancel'?'Потсетникот за овој месец е откажан.':'Можеш рачно да подготвиш извештај.'} Ништо не се праќа без твоја потврда.</p><form id="reportSend">${field('Месец','sendMonth','type=month required value="'+safe(s.month)+'"')}<label>Сметководство<select id="reportRecipient" required><option value="">Избери примач</option>${accountants.map(x=>'<option value="'+safe(x.user_id)+'">'+safe(x.email)+'</option>').join('')}</select></label><div class="row"><button id="prepareReport" ${accountants.length?'':'disabled'}>Прегледај пред испраќање</button><button type=button class=secondary id="remindLater">Подоцна</button><button type=button class=secondary id="cancelReport">Откажи</button></div></form><div id="sendPreview"></div></section>`);
+ const decide=async decision=>{await api('/reports/decide','POST',{decision});msg(decision==='later'?'Одложено за два часа.':'Ништо не е испратено.');await monthly();};
+ onclick('remindLater',()=>decide('later'));onclick('cancelReport',()=>decide('cancel'));
+ onsubmit('reportSend',async()=>{
+  const month=$('sendMonth').value,recipient=$('reportRecipient').value,today=dateNow();
+  if(!/^20\d\d-(0[1-9]|1[0-2])$/.test(month)||month>today.slice(0,7))throw Error('Избери важечки месец.');
+  const [y,m]=month.split('-').map(Number),from=month+'-01',to=month===today.slice(0,7)?today:new Date(Date.UTC(y,m,0)).toISOString().slice(0,10);
+  const rows=await api('/hours?'+new URLSearchParams({from,to})),label=accountants.find(x=>x.user_id===recipient)?.email;
+  if(!rows.length)throw Error('Нема синхронизирани часови за тој период.');
+  $('sendPreview').innerHTML='<p><strong>'+safe(from)+' до '+safe(to)+'</strong> · '+rows.length+' записи · '+hh(rows.reduce((n,r)=>n+r.worked,0))+' работено. Примач: '+safe(label)+'. Ќе биде достапно во неговиот WFAG, не по имејл.</p><button id="sendApproved">Испрати до сметководство</button>';
+  onclick('sendApproved',async()=>{const button=$('sendApproved');button.disabled=true;try{const sent=await api('/reports/send','POST',{month,recipient,confirmed:true});msg('Извештајот е испратен до '+sent.recipient+' во WFAG.');await monthly();}finally{button.disabled=false;}});
+ });
+}
+async function received(){
+ const seq=++viewNumber,reports=await api('/reports/received');if(seq!==viewNumber)return;
+ panel('Примени извештаи',reports.map(x=>'<section class="card"><h2>'+safe(x.date_from)+' до '+safe(x.date_to)+'</h2><p>'+safe(timing.format(new Date(x.delivered_at)))+'</p><button data-pdf="'+safe(x.id)+'">PDF</button> <button data-xlsx="'+safe(x.id)+'" class=secondary>Excel</button></section>').join('')||'<p>Нема примени извештаи.</p>');
+ main.querySelectorAll('[data-pdf],[data-xlsx]').forEach(b=>b.onclick=wrap(async()=>{
+  const x=await api('/reports/received/'+(b.dataset.pdf||b.dataset.xlsx));
+  if(b.dataset.pdf)await makePdf(x.rows,x.from,x.to);
+  else download('WFAG-'+x.from+'-'+x.to+'.xlsx',globalThis.WFXlsx.create([hrHeaders,...x.rows.map(showRow)]),'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  await api('/reports/event','POST',{kind:b.dataset.pdf?'pdf':'excel',from:x.from,to:x.to});
+ }));
+}
 async function events(){
  const seq=++viewNumber,rows=await api('/events');if(seq!==viewNumber)return;
  const labels={pickup_created:'Нова роба',pickup_status:'Променет статус на роба',pickup_imported:'Префрлен товар',pickup_deleted:'Отстранет товар',report_exported:'Преземен извештај',report_confirmed:'Потврден извештај'};
  panel('Известувања',rows.map(x=>'<article class="card"><h2>'+safe(labels[x.kind]||x.kind)+'</h2><p>'+safe(x.actor)+' · '+safe(timing.format(new Date(x.at)))+'</p></article>').join('')||'<p>Нема известувања.</p>');
 }
 async function start(){
- let token=new URLSearchParams(location.hash.slice(1)).get('invite')||sessionStorage.getItem('wfag.invite')||'';
- if(token){sessionStorage.setItem('wfag.invite',token);history.replaceState(null,'','/');}
+ let token=window.WFAG_INVITE||new URLSearchParams(location.hash.slice(1)).get('invite')||sessionStorage.getItem('wfag.invite')||'';
+ window.WFAG_INVITE='';
+ if(token){sessionStorage.setItem('wfag.invite',token);if(!window.WFAG_RPC)history.replaceState(null,'','/');}
+ if(token){
+  panel('Покана за WFAG','<section class="card"><p>Внеси го твоето име за другите да гледаат кој додал или изменил товар.</p><form id="inviteForm">'+field('Име и презиме','joinName','required maxlength=120 autocomplete=name')+'<button>Прифати покана</button></form><button id="skipInvite" class="secondary">Назад кон најава</button></section>');
+  onclick('skipInvite',async()=>{sessionStorage.removeItem('wfag.invite');await start();});
+  onsubmit('inviteForm',async()=>{
+   const r=await api('/invite/accept','POST',{token,name:$('joinName').value});
+   sessionStorage.removeItem('wfag.invite');
+   panel('Твој личен код','<section class="card"><p>Зачувај го кодот на безбедно. Ќе ти треба ако се одјавиш, го смениш телефонот или сакаш да се најавиш од друг уред. Не го споделувај.</p><label>Личен код<input id="personalKey" readonly></label><div class="row"><button id="copyKey" class="secondary">Копирај код</button><button id="enterWFAG">Отвори WFAG</button></div></section>');
+   $('personalKey').value=r.loginKey;
+   onclick('copyKey',async()=>{try{await navigator.clipboard.writeText(r.loginKey);msg('Личниот код е копиран.');}catch{$('personalKey').select();msg('Копирај го означениот код.');}});
+   onclick('enterWFAG',start);
+  });return;
+ }
  try{user=await api('/me');}catch(err){
-  if(err.status===401){panel('Пристап до WFAG','<section class="card"><p>Најави се со својата сметка за да продолжиш.</p><a class="button" target="_top" href="'+safe(signIn(token))+'">Најави се</a></section>');return;}
-  if(err.status===403&&token){panel('Покана за WFAG','<section class="card"><p>Прифати ја поканата со сметката што ја користиш сега.</p><button id="accept">Прифати покана</button></section>');onclick('accept',async()=>{await api('/invite/accept','POST',{token});sessionStorage.removeItem('wfag.invite');await start();});return;}
-  if(err.status===403){panel('Пристап до WFAG','<section class="card"><p>Оваа сметка нема пристап. Отвори ја поканата што ти ја прати сопственикот.</p><a href="/signout-with-chatgpt" target="_top">Одјави се</a></section>');return;}
+  if(err.status===401||err.status===403){
+   panel('Пристап до WFAG','<section class="card"><p>Ова е приватен портал. Отвори лична покана или најави се со твојот WFAG код. Не ти треба ChatGPT сметка.</p><form id="loginForm">'+field('Личен код','loginKey','type=password required minlength=64 maxlength=64 autocomplete=current-password')+'<button>Најави се</button></form></section>');
+   onsubmit('loginForm',async()=>{await api('/login','POST',{key:$('loginKey').value.trim()});await start();});return;
+  }
   panel('WFAG','<section class="card"><p>'+safe(err.message)+'</p><button id="retry">Пробај повторно</button></section>');onclick('retry',start);return;
  }
- sessionStorage.removeItem('wfag.invite');setupNav();if(user.role==='accountant')await hours();else await pickups();
+ setupNav();if(user.role==='accountant')await hours();else await pickups();
 }
 wrap(start)();
-if('serviceWorker'in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});
+if(!window.WFAG_RPC&&'serviceWorker'in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});

@@ -4,7 +4,9 @@
  "type": "module",
  "scripts": {
   "build": "node build.mjs",
-  "test": "node --disable-warning=ExperimentalWarning --experimental-transform-types tests/api.test.ts"
+  "test": "node --disable-warning=ExperimentalWarning --experimental-transform-types tests/api.test.ts",
+  "build:google": "node build-apps-script.mjs",
+  "test:google": "node tests/apps-script.test.mjs"
  },
  "dependencies": {
   "jspdf": "4.2.1"

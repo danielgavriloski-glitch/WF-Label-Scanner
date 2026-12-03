@@ -1,7 +1,8 @@
+import {monthWindow,dueNow} from './reports.ts';
 import { can, PICKUP_STATUSES, type Role } from './domain.ts';
 
 interface Sql { bind(...args: unknown[]): Sql; run(): Promise<{meta: {changes: number}}>; first<T>(): Promise<T|null>; all<T>(): Promise<{results:T[]}> }
-export interface Env { DB: {prepare(s:string): Sql; batch(s:Sql[]): Promise<unknown[]>}; WFAG_OWNER_EMAIL: string }
+export interface Env { DB: {prepare(s:string): Sql; batch(s:Sql[]): Promise<unknown[]>}; WFAG_OWNER_EMAIL: string; WFAG_OWNER_KEY_SHA256?: string }
 type Actor = {id:string;email:string;role:Role};
 type Payload = Record<string,unknown>;
 const headers = {'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'};
@@ -23,17 +24,30 @@ const calendarDay = (x:unknown)=>{
  if(!/^20\d\d-\d\d-\d\d$/.test(s)||!Number.isFinite(+d)||d.toISOString().slice(0,10)!==s)throw new HttpError(400,'Невалиден датум.');
  return s;
 };
-function identity(r:Request) {
- const id=r.headers.get('oai-authenticated-user-id')||'',email=(r.headers.get('oai-authenticated-user-email')||'').trim().toLowerCase();
- if(!id||!email)throw new HttpError(401,'Најави се за да продолжиш.');
- return {id,email};
+const OWNER='wfag-owner',SESSION_SECONDS=30*86400;
+const sessionToken=(r:Request)=>(r.headers.get('cookie')||'').match(/(?:^|;\s*)__Host-wfag=([a-f0-9]{64})(?:;|$)/)?.[1];
+const cookie=(token:string,age=SESSION_SECONDS)=>'__Host-wfag='+token+'; Path=/; Max-Age='+age+'; Secure; HttpOnly; SameSite=Strict';
+function authResponse(body:unknown,token:string,age?:number){
+ const r=json(body);r.headers.set('set-cookie',cookie(token,age));return r;
 }
+async function session(e:Env,who:string){
+ const token=randomToken();
+ await e.DB.batch([
+  sql(e,'DELETE FROM sessions WHERE expires<=?',Date.now()),
+  sql(e,'INSERT INTO sessions VALUES(?,?,?)',await digest(token),who,Date.now()+SESSION_SECONDS*1000),
+ ]);
+ return token;
+}
+const equal=(a:string,b:string)=>{if(a.length!==b.length)return false;let delta=0;for(let i=0;i<a.length;i++)delta|=a.charCodeAt(i)^b.charCodeAt(i);return delta===0;};
 async function actor(r:Request,env:Env):Promise<Actor>{
- const who=identity(r);
- if(env.WFAG_OWNER_EMAIL?.trim().toLowerCase()===who.email)return {...who,role:'owner'};
- const member=await sql(env,'SELECT role FROM members WHERE user_id=?',who.id).first<{role:Role}>();
- if(!member)throw new HttpError(403,'Потребен е линк за пристап од сопственикот.');
- return {...who,role:member.role};
+ const token=sessionToken(r);
+ if(!token)throw new HttpError(401,'Најави се за да продолжиш.');
+ const who=await sql(env,'SELECT user_id FROM sessions WHERE digest=? AND expires>?',await digest(token),Date.now()).first<{user_id:string}>();
+ if(!who)throw new HttpError(401,'Сесијата е истечена. Најави се повторно.');
+ if(who.user_id===OWNER)return {id:OWNER,email:env.WFAG_OWNER_EMAIL,role:'owner'};
+ const member=await sql(env,'SELECT email,role FROM members WHERE user_id=?',who.user_id).first<{email:string;role:Role}>();
+ if(!member)throw new HttpError(403,'Пристапот е повлечен.');
+ return {id:who.user_id,...member};
 }
 async function data(r:Request,max=140_000,device=false):Promise<Payload>{
  if(!device&&r.headers.get('origin')!==new URL(r.url).origin)throw new HttpError(403,'Недозволено барање.');
@@ -68,21 +82,34 @@ function hour(input:unknown) {
 export async function handleApi(r:Request,e:Env):Promise<Response>{
  try {
   const u=new URL(r.url),p=u.pathname,m=r.method;
+  if(p==='/api/login'&&m==='POST'){
+   const b=await data(r,4096),key=text(b.key,70,true);
+   if(!/^[a-f0-9]{64}$/.test(key))throw new HttpError(401,'Провери го личниот код.');
+   const hash=await digest(key);
+   if(e.WFAG_OWNER_KEY_SHA256&&equal(hash,e.WFAG_OWNER_KEY_SHA256)){
+    return authResponse({role:'owner'},await session(e,OWNER));
+   }
+   const member=await sql(e,'SELECT m.user_id,m.role FROM members m JOIN login_keys k ON k.user_id=m.user_id WHERE k.digest=?',hash).first<{user_id:string;role:Role}>();
+   if(!member)throw new HttpError(401,'Провери го личниот код.');
+   return authResponse({role:member.role},await session(e,member.user_id));
+  }
+  if(p==='/api/logout'&&m==='POST'){
+   await data(r,4096);const token=sessionToken(r);
+   if(token)await sql(e,'DELETE FROM sessions WHERE digest=?',await digest(token)).run();
+   return authResponse({ok:true},'',0);
+  }
   if(p==='/api/invite/accept'&&m==='POST'){
-   const who=identity(r),b=await data(r),token=text(b.token,90,true);
+   const b=await data(r,4096),token=text(b.token,90,true),name=text(b.name,120,true);
    if(!/^[a-f0-9]{64}$/.test(token))throw new HttpError(400,'Невалиден код.');
-   const key=await digest(token);
-   const invite=await sql(e,'SELECT role FROM invitations WHERE digest=? AND expires>? AND claimed_by IS NULL',key,Date.now()).first<{role:Role}>();
-   if(!invite)throw new HttpError(410,'Линкот е искористен или истечен.');
-   const existing=await sql(e,'SELECT role FROM members WHERE user_id=?',who.id).first<{role:Role}>();
-   if(existing&&existing.role!==invite.role)throw new HttpError(409,'Оваа сметка веќе има друга улога.');
+   const key=await digest(token), id=crypto.randomUUID(), loginKey=randomToken(), loginDigest=await digest(loginKey), t=Date.now();
    await e.DB.batch([
-    sql(e,'UPDATE invitations SET claimed_by=? WHERE digest=? AND expires>? AND claimed_by IS NULL',who.id,key,Date.now()),
-    sql(e,'INSERT OR IGNORE INTO members(user_id,email,role) SELECT ?,?,role FROM invitations WHERE digest=? AND claimed_by=?',who.id,who.email,key,who.id),
+    sql(e,'UPDATE invitations SET claimed_by=? WHERE digest=? AND expires>? AND claimed_by IS NULL',id,key,t),
+    sql(e,'INSERT INTO members(user_id,email,role) SELECT ?,?,role FROM invitations WHERE digest=? AND claimed_by=?',id,name,key,id),
+    sql(e,'INSERT INTO login_keys(digest,user_id) SELECT ?,user_id FROM members WHERE user_id=?',loginDigest,id),
    ]);
-   const actual=await sql(e,'SELECT claimed_by FROM invitations WHERE digest=?',key).first<{claimed_by:string}>();
-   if(actual?.claimed_by!==who.id)throw new HttpError(410,'Линкот веќе е искористен.');
-   return json({role:invite.role});
+   const actual=await sql(e,'SELECT role FROM members WHERE user_id=?',id).first<{role:Role}>();
+   if(!actual)throw new HttpError(410,'Линкот е искористен или истечен.');
+   return authResponse({role:actual.role,loginKey},await session(e,id));
   }
   const deviceRoutes=['/api/hours/sync','/api/pickups/import','/api/device/status'];
   let a:Actor,device=false;
@@ -104,7 +131,7 @@ export async function handleApi(r:Request,e:Env):Promise<Response>{
   if(p==='/api/device'&&m==='DELETE'){owner();await data(r);await sql(e,'DELETE FROM devices').run();return json({ok:true});}
   if(p==='/api/me'&&m==='GET')return json({role:a.role,email:a.email});
   if(p==='/api/members'&&m==='GET'){owner();return json((await sql(e,'SELECT user_id,email,role FROM members ORDER BY email').all()).results);}
-  if(p==='/api/members/revoke'&&m==='POST'){owner();const b=await data(r);const id=text(b.id,200,true);await e.DB.batch([sql(e,'DELETE FROM members WHERE user_id=?',id),event(e,'member_revoked',id,a.id,{})]);return json({ok:true});}
+  if(p==='/api/members/revoke'&&m==='POST'){owner();const b=await data(r);const id=text(b.id,200,true);await e.DB.batch([sql(e,'DELETE FROM sessions WHERE user_id=?',id),sql(e,'DELETE FROM login_keys WHERE user_id=?',id),sql(e,'DELETE FROM members WHERE user_id=?',id),event(e,'member_revoked',id,a.id,{})]);return json({ok:true});}
   if(p==='/api/invites'&&m==='POST'){
    owner();const b=await data(r),role=b.role;if(role!=='colleague'&&role!=='accountant')throw new HttpError(400,'Невалидна улога.');
    const token=randomToken();
@@ -160,6 +187,52 @@ export async function handleApi(r:Request,e:Env):Promise<Response>{
    if(new Set(rows.map(x=>x.day)).size!==rows.length)throw new HttpError(400,'Датумите се повторуваат.');
    if(rows.length)await e.DB.batch(rows.map(x=>sql(e,'INSERT INTO hours VALUES(?,?,?) ON CONFLICT(day) DO UPDATE SET payload=excluded.payload,revision=excluded.revision WHERE excluded.revision>hours.revision',x.day,JSON.stringify(x),rev)));
    return json({processed:rows.length});
+  }
+  if(p==='/api/reports/status'&&m==='GET'){
+   owner();const at=new Date(),period=monthWindow(at);
+   const decision=await sql(e,'SELECT decision,remind_at FROM report_decisions WHERE month=?',period.month).first<{decision:string;remind_at:string|null}>();
+   return json({...dueNow(at,decision),decision:decision?.decision||null,remindAt:decision?.remind_at||null});
+  }
+  if(p==='/api/reports/decide'&&m==='POST'){
+   owner();const b=await data(r,4096),at=new Date();
+   if(b.decision!=='later'&&b.decision!=='cancel')throw new HttpError(400,'Избери „Подоцна“ или „Откажи“.');
+   const w=monthWindow(at),remind=b.decision==='later'?new Date(+at+2*3600000).toISOString():null;
+   await e.DB.batch([
+    sql(e,"INSERT INTO report_decisions VALUES(?,?,?,?) ON CONFLICT(month) DO UPDATE SET decision=excluded.decision,changed_at=excluded.changed_at,remind_at=excluded.remind_at WHERE report_decisions.decision<>'sent'",w.month,b.decision,at.toISOString(),remind),
+    event(e,'report_'+String(b.decision),w.month,a.email,{},at.toISOString())
+   ]);
+   return json({ok:true,remindAt:remind});
+  }
+  if(p==='/api/reports/send'&&m==='POST'){
+   owner();const b=await data(r,4096);
+   if(b.confirmed!==true)throw new HttpError(409,'Потребна е потврда пред испраќање.');
+   const at=new Date(),month=text(b.month,7,true),recipient=text(b.recipient,100,true);
+   let w;try{w=monthWindow(at,month);}catch{throw new HttpError(400,'Невалиден месец.');}
+   const allowed=await sql(e,"SELECT email FROM members WHERE user_id=? AND role='accountant'",recipient).first<{email:string}>();
+   if(!allowed)throw new HttpError(400,'Избери активен пристап за сметководство.');
+   const rows=await sql(e,'SELECT payload FROM hours WHERE day>=? AND day<=? ORDER BY day',w.from,w.to).all<{payload:string}>();
+   if(!rows.results.length)throw new HttpError(409,'Прво синхронизирај ги часовите за овој месец.');
+   const snapshot='['+rows.results.map(r=>r.payload).join(',')+']',t=at.toISOString();
+   const id=await digest(recipient+':'+w.month+':'+snapshot);
+   await e.DB.batch([
+    sql(e,"INSERT OR IGNORE INTO report_deliveries SELECT ?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM members WHERE user_id=? AND role='accountant')",id,recipient,w.month,w.from,w.to,t,snapshot,recipient),
+    sql(e,"INSERT INTO events(kind,subject,actor,detail,at) SELECT 'report_sent',?,?,json_object('recipient',?),? WHERE changes()=1",w.month,a.email,allowed.email,t),
+    sql(e,"INSERT INTO report_decisions SELECT ?, 'sent', ?, NULL WHERE EXISTS(SELECT 1 FROM report_deliveries WHERE id=?) ON CONFLICT(month) DO UPDATE SET decision='sent',changed_at=excluded.changed_at,remind_at=NULL",w.month,t,id)
+   ]);
+   if(!await sql(e,'SELECT id FROM report_deliveries WHERE id=?',id).first())throw new HttpError(409,'Пристапот е повлечен. Избери друг примач.');
+   return json({id,from:w.from,to:w.to,recipient:allowed.email});
+  }
+  if(p==='/api/reports/received'&&m==='GET'){
+   if(a.role!=='accountant')throw new HttpError(403,'За сметководство.');
+   const rows=await sql(e,'SELECT id,report_month,date_from,date_to,delivered_at FROM report_deliveries WHERE recipient=? ORDER BY delivered_at DESC',a.id).all();
+   return json(rows.results);
+  }
+  const delivery=p.match(/^\/api\/reports\/received\/([a-f0-9]{64})$/);
+  if(delivery&&m==='GET'){
+   if(a.role!=='accountant')throw new HttpError(403,'За сметководство.');
+   const r=await sql(e,'SELECT date_from,date_to,rows_json FROM report_deliveries WHERE id=? AND recipient=?',delivery[1],a.id).first<{date_from:string;date_to:string;rows_json:string}>();
+   if(!r)throw new HttpError(404,'Извештајот не постои.');
+   return json({from:r.date_from,to:r.date_to,rows:JSON.parse(r.rows_json)});
   }
   if(p==='/api/reports/event'&&m==='POST'){
    allow('reports:export');const b=await data(r),from=calendarDay(b.from),to=calendarDay(b.to);

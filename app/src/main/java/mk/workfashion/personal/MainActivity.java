@@ -53,6 +53,7 @@ public class MainActivity extends Activity {
         super.onCreate(saved);
         stateFile=new AtomicFile(new File(getFilesDir(), "workfashion-state.json"));
         CargoReminderReceiver.schedule(this);
+        MonthlyReportReceiver.schedule(this);
         
         if(android.os.Build.VERSION.SDK_INT>=33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED) requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 98);
         documentVisit=getPreferences(0).getString("documentVisit","");
@@ -91,7 +92,7 @@ public class MainActivity extends Activity {
                 if(!request.getUrl().toString().startsWith("file:///android_asset/"))return new WebResourceResponse("text/plain","UTF-8",new ByteArrayInputStream(new byte[0]));
                 return null;
             }
-            @Override public void onPageFinished(WebView view,String url){ready=true;}
+            @Override public void onPageFinished(WebView view,String url){ready=true;showMonthlyReportIfRequested();}
         });
         webView.loadUrl("file:///android_asset/index.html");
     }
@@ -195,6 +196,15 @@ public class MainActivity extends Activity {
         }catch(Exception e){return false;}
     }
     public class LocalBridge {
+        private java.net.HttpURLConnection wfagOpenSharedConnection(java.net.URL url) throws java.io.IOException {
+            java.net.HttpURLConnection conn=(java.net.HttpURLConnection)url.openConnection();
+            conn.setConnectTimeout(7000);conn.setReadTimeout(10000);conn.setInstanceFollowRedirects(false);
+            conn.setRequestProperty("Accept","application/json");
+            return conn;
+        }
+        @JavascriptInterface public boolean monthlyReportDecision(String month,String decision){
+            return MonthlyReportReceiver.decide(MainActivity.this,month,decision);
+        }
         @JavascriptInterface public boolean hasSharedDevice(){
             return !getSharedPreferences("wfag_shared_device", MODE_PRIVATE).getString("token","").isEmpty();
         }
@@ -215,24 +225,44 @@ public class MainActivity extends Activity {
                     String token=pairing?newToken:prefs.getString("token","");
                     String base=pairing?origin:prefs.getString("origin","");
                     java.net.URI uri=new java.net.URI(base);
-                    if(!"https".equals(uri.getScheme())||uri.getHost()==null||uri.getUserInfo()!=null||uri.getQuery()!=null||uri.getFragment()!=null||
-                        (uri.getPath()!=null&&!uri.getPath().isEmpty()&&!"/".equals(uri.getPath()))||!token.matches("[a-f0-9]{64}"))
+                    boolean google="script.google.com".equals(uri.getHost())&&uri.getPath()!=null&&uri.getPath().matches("/macros/s/[a-zA-Z0-9_-]{20,200}/exec");
+                    if(!"https".equals(uri.getScheme())||uri.getHost()==null||uri.getUserInfo()!=null||uri.getQuery()!=null||uri.getFragment()!=null||uri.getPort()!=-1||
+                        (!google&&uri.getPath()!=null&&!uri.getPath().isEmpty()&&!"/".equals(uri.getPath()))||!token.matches("[a-f0-9]{64}"))
                         throw new Exception("Провери ги адресата и кодот за поврзување.");
-                    conn=(java.net.HttpURLConnection)uri.resolve(path).toURL().openConnection();
-                    conn.setConnectTimeout(7000);conn.setReadTimeout(10000);conn.setInstanceFollowRedirects(false);
-                    conn.setRequestProperty("Authorization","Bearer "+token);
-                    conn.setRequestProperty("Accept","application/json");
-                    if(!"/api/device/status".equals(path)){
-                        byte[] bytes=payload.getBytes(java.nio.charset.StandardCharsets.UTF_8);
-                        if(bytes.length>140000)throw new Exception("Премногу податоци во едно барање.");
+                    conn=wfagOpenSharedConnection((google?uri:uri.resolve(path)).toURL());
+                    if(!google)conn.setRequestProperty("Authorization","Bearer "+token);
+                    if(google||!"/api/device/status".equals(path)){
+                        String request=google?new JSONObject().put("path",path.substring(4)).put("method","/api/device/status".equals(path)?"GET":"POST")
+                            .put("body",new JSONObject(payload)).put("token",token).toString():payload;
+                        byte[] bytes=request.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                        if(bytes.length>150000)throw new Exception("Премногу податоци во едно барање.");
                         conn.setRequestMethod("POST");conn.setRequestProperty("Content-Type","application/json");conn.setDoOutput(true);
                         conn.setFixedLengthStreamingMode(bytes.length);
                         try(java.io.OutputStream out=conn.getOutputStream()){out.write(bytes);}
                     }
-                    int code=conn.getResponseCode();result.put("status",code);
+                    int code=conn.getResponseCode();
+                    if(google&&(code==302||code==303)){
+                        String redirects=conn.getHeaderField("Location");
+                        if(redirects==null)throw new Exception("Google Drive не одговори.");
+                        java.net.URI responseUrl=new java.net.URI(redirects);
+                        if(!"https".equals(responseUrl.getScheme())||!"script.googleusercontent.com".equals(responseUrl.getHost())
+                           ||responseUrl.getUserInfo()!=null||responseUrl.getPort()!=-1)
+                            throw new Exception("Провери дали WFAG е објавен во Google Apps Script.");
+                        conn.disconnect();
+                        conn=wfagOpenSharedConnection(responseUrl.toURL()); // Never forward the device token or POST body on redirects.
+                        code=conn.getResponseCode();
+                    }
+                    result.put("status",code);
                     String type=conn.getContentType();
                     if(code<200||code>=300||type==null||!type.startsWith("application/json"))
                         throw new Exception(code==403?"Телефонот нема пристап. Направи нов код.":"Споделениот WFAG не одговори.");
+                    if(google){
+                        byte[] buffer=new byte[2048];int n;java.io.ByteArrayOutputStream reply=new java.io.ByteArrayOutputStream();
+                        try(java.io.InputStream in=conn.getInputStream()){while((n=in.read(buffer))!=-1){
+                            if(reply.size()+n>16000)throw new Exception("Невалиден одговор од Google Drive.");reply.write(buffer,0,n);}}
+                        JSONObject response=new JSONObject(reply.toString("UTF-8"));
+                        if(!response.optBoolean("ok"))throw new Exception(response.optString("error","Синхронизацијата не успеа."));
+                    }
                     if(pairing)prefs.edit().putString("origin",base).putString("token",token).apply();
                     result.put("ok",true);
                 } catch(Exception err) {try{result.put("error",err.getMessage()==null?"Не се синхронизира.":err.getMessage());}catch(Exception ignored){}}
@@ -247,7 +277,7 @@ public class MainActivity extends Activity {
                 if(!"https".equals(target.getScheme())||target.getHost()==null||target.getUserInfo()!=null||target.getQuery()!=null||target.getFragment()!=null)
                     return false;
                 String path=target.getPath();
-                if(path!=null&&!path.isEmpty()&&!"/".equals(path)) return false;
+                if(path!=null&&!path.isEmpty()&&!"/".equals(path)&&!("script.google.com".equals(target.getHost())&&path.matches("/macros/s/[a-zA-Z0-9_-]{20,200}/exec"))) return false;
                 runOnUiThread(()->{try {startActivity(new Intent(Intent.ACTION_VIEW,target));}
                     catch(Exception e){error("Не можам да го отворам прелистувачот.");}});
                 return true;
@@ -384,6 +414,19 @@ public class MainActivity extends Activity {
     @Override public void onBackPressed(){
         if(!ready){super.onBackPressed();return;}
         webView.evaluateJavascript("window.onNativeBack?onNativeBack():false",value->{if(!"true".equals(value))super.onBackPressed();});
+    }
+    @Override protected void onNewIntent(Intent intent){
+        super.onNewIntent(intent);
+        setIntent(intent);showMonthlyReportIfRequested();
+    }
+    private void showMonthlyReportIfRequested(){
+        if(!ready||webView==null)return;
+        Intent intent=getIntent();
+        if(intent==null)return;
+        String month=intent.getStringExtra(MonthlyReportReceiver.EXTRA_MONTH);
+        if(month==null||!month.matches("20[0-9]{2}-(0[1-9]|1[0-2])"))return;
+        intent.removeExtra(MonthlyReportReceiver.EXTRA_MONTH);
+        webView.evaluateJavascript("window.WFShared&&window.WFShared.monthlyPrompt("+JSONObject.quote(month)+")",null);
     }
     @Override protected void onResume(){
         super.onResume();
