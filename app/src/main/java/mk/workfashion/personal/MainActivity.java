@@ -195,6 +195,64 @@ public class MainActivity extends Activity {
         }catch(Exception e){return false;}
     }
     public class LocalBridge {
+        @JavascriptInterface public boolean hasSharedDevice(){
+            return !getSharedPreferences("wfag_shared_device", MODE_PRIVATE).getString("token","").isEmpty();
+        }
+        @JavascriptInterface public void disconnectSharedDevice(){
+            getSharedPreferences("wfag_shared_device", MODE_PRIVATE).edit().clear().apply();
+        }
+        @JavascriptInterface public void sharedDeviceRequest(String id,String path,String payload,String origin,String newToken){
+            if(id==null||!id.matches("[a-z0-9]{1,40}")) return;
+            new Thread(()->{
+                JSONObject result=new JSONObject();
+                java.net.HttpURLConnection conn=null;
+                try {
+                    if(!"/api/device/status".equals(path)&&!"/api/pickups/import".equals(path)&&!"/api/hours/sync".equals(path))
+                        throw new Exception("Недозволено барање.");
+                    boolean pairing=newToken!=null&&!newToken.isEmpty();
+                    if(pairing&&!"/api/device/status".equals(path))throw new Exception("Неважечко поврзување.");
+                    android.content.SharedPreferences prefs=getSharedPreferences("wfag_shared_device",MODE_PRIVATE);
+                    String token=pairing?newToken:prefs.getString("token","");
+                    String base=pairing?origin:prefs.getString("origin","");
+                    java.net.URI uri=new java.net.URI(base);
+                    if(!"https".equals(uri.getScheme())||uri.getHost()==null||uri.getUserInfo()!=null||uri.getQuery()!=null||uri.getFragment()!=null||
+                        (uri.getPath()!=null&&!uri.getPath().isEmpty()&&!"/".equals(uri.getPath()))||!token.matches("[a-f0-9]{64}"))
+                        throw new Exception("Провери ги адресата и кодот за поврзување.");
+                    conn=(java.net.HttpURLConnection)uri.resolve(path).toURL().openConnection();
+                    conn.setConnectTimeout(7000);conn.setReadTimeout(10000);conn.setInstanceFollowRedirects(false);
+                    conn.setRequestProperty("Authorization","Bearer "+token);
+                    conn.setRequestProperty("Accept","application/json");
+                    if(!"/api/device/status".equals(path)){
+                        byte[] bytes=payload.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                        if(bytes.length>140000)throw new Exception("Премногу податоци во едно барање.");
+                        conn.setRequestMethod("POST");conn.setRequestProperty("Content-Type","application/json");conn.setDoOutput(true);
+                        conn.setFixedLengthStreamingMode(bytes.length);
+                        try(java.io.OutputStream out=conn.getOutputStream()){out.write(bytes);}
+                    }
+                    int code=conn.getResponseCode();result.put("status",code);
+                    String type=conn.getContentType();
+                    if(code<200||code>=300||type==null||!type.startsWith("application/json"))
+                        throw new Exception(code==403?"Телефонот нема пристап. Направи нов код.":"Споделениот WFAG не одговори.");
+                    if(pairing)prefs.edit().putString("origin",base).putString("token",token).apply();
+                    result.put("ok",true);
+                } catch(Exception err) {try{result.put("error",err.getMessage()==null?"Не се синхронизира.":err.getMessage());}catch(Exception ignored){}}
+                finally {if(conn!=null)conn.disconnect();}
+                String encoded=JSONObject.quote(result.toString());
+                runOnUiThread(()->webView.evaluateJavascript("window.WFShared&&window.WFShared.reply("+JSONObject.quote(id)+","+encoded+")",null));
+            },"WFAG-shared-device").start();
+        }
+        @JavascriptInterface public boolean openSharedPortal(String address){
+            try {
+                Uri target=Uri.parse(address);
+                if(!"https".equals(target.getScheme())||target.getHost()==null||target.getUserInfo()!=null||target.getQuery()!=null||target.getFragment()!=null)
+                    return false;
+                String path=target.getPath();
+                if(path!=null&&!path.isEmpty()&&!"/".equals(path)) return false;
+                runOnUiThread(()->{try {startActivity(new Intent(Intent.ACTION_VIEW,target));}
+                    catch(Exception e){error("Не можам да го отворам прелистувачот.");}});
+                return true;
+            } catch(Exception e){return false;}
+        }
         @JavascriptInterface public boolean isAdminConfigured(){return adminConfigured();}
         @JavascriptInterface public boolean setupAdminPassword(String password){return setupAdmin(password);}
         @JavascriptInterface public boolean verifyAdminPassword(String password){return verifyAdmin(password);}

@@ -13,8 +13,8 @@ android {
         applicationId 'mk.workfashion.personal'
         minSdk 26
         targetSdk 35
-        versionCode 28
-        versionName '3.5.1'
+        versionCode 30
+        versionName '3.7.0'
         testInstrumentationRunner project.findProperty('wfagTestRunner') ?: 'mk.workfashion.personal.SmokeInstrumentation'
         manifestPlaceholders = [appLabel: 'Workfashion · Мои часови']
     }
