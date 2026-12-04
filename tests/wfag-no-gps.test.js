@@ -1,0 +1,18 @@
+'use strict';
+const assert=require('node:assert/strict'),fs=require('node:fs');
+const Core=require('../app/src/main/assets/core.js');
+require('../app/src/main/assets/v12-core.js');
+require('../app/src/main/assets/simple-hours.js');
+const manifest=fs.readFileSync('app/src/main/AndroidManifest.xml','utf8');
+assert.doesNotMatch(manifest,/android\.permission\.(ACCESS_FINE_LOCATION|ACCESS_COARSE_LOCATION|ACCESS_BACKGROUND_LOCATION|FOREGROUND_SERVICE_LOCATION)/);
+assert.doesNotMatch(manifest,/<service[^>]+(?:RouteTrackingService|WorkdayArrivalService)/);
+const page=fs.readFileSync('app/src/main/assets/index.html','utf8');
+assert.doesNotMatch(page,/<script[^>]+(?:workday-integration|workday-ui)\.js/);
+const now=new Date('2026-12-04T18:00:00+01:00'),state=Core.fresh(now);
+state.settings.trackStart='2026-12-01';
+state.workdaySettings={mode:'geofence',activatedOn:'2026-12-01',workplace:{lat:1,lon:2}};
+state.workdaySessions={'2026-12-03':{startAt:Date.parse('2026-12-03T00:00:00Z'),endAt:Date.parse('2026-12-04T12:00:00Z')}};
+const original=JSON.stringify(state);
+assert.equal(Core.period(state,'2026-12-03','2026-12-03',now).worked,480,'Legacy GPS sessions cannot add hours');
+assert.equal(JSON.stringify(state),original,'Historical GPS data remains untouched in backups');
+console.log('GPS-free release: no location permissions/services, no geofenced time accrual, original history preserved');

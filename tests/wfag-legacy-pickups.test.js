@@ -1,0 +1,17 @@
+const assert=require('node:assert/strict');
+const cargo=require('../app/src/main/assets/cargo-core.js');
+const stamp='2026-11-21T10:00:00.000Z';
+const old={id:'pickup-Legacy-a',from:'Стара пратка',goods:'Материјал',address:'Магацин',note:'',status:'picked_up',createdAt:stamp,updatedAt:stamp,pickedAt:stamp,visitId:'visit-old',packages:4,pickedPackages:4};
+const visit={id:'visit-old',documents:[{id:'doc-old',fileId:'scan-old.pdf'}]};
+const local=cargo.put(cargo.fresh(),{company:'Нова роба',goods:'Пратка',location:'Магацин'}).log;
+const before=JSON.stringify(visit);
+const s={cargoLog:local,pickupLog:{version:1,items:[old,{...old,id:'pickup-Legacy-b',status:'pending',pickedAt:'',visitId:'',pickedPackages:0}]},warehouseLog:{visits:[visit]}};
+cargo.restoreLegacyPickups(s);cargo.restoreLegacyPickups(s);
+const mapped=cargo.validate(s.cargoLog).shipments;
+assert.equal(mapped.length,3);
+assert.equal(mapped[1].status,'picked_up');assert.equal(mapped[2].status,'pending');
+assert.equal(mapped[1].visitIds[0],visit.id);
+assert.equal(JSON.stringify(s.warehouseLog.visits[0]),before);
+assert.equal(s.pickupLog.items[0].id,old.id);
+assert.match(mapped[1].id,/^cargo_[a-z0-9_]{1,94}$/);
+console.log('Legacy pickup list: completed cargo, pending cargo, no duplicates, original document links unchanged');

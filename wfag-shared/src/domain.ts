@@ -5,7 +5,7 @@ export type Role = "owner" | "colleague" | "accountant";
 export type Permission = "pickup:create" | "pickup:read" | "pickup:status" | "pickup:delete" | "hours:read" | "hours:write" | "reports:export" | "reports:send";
 const grants: Record<Role, ReadonlySet<Permission>> = {
   owner: new Set(["pickup:create","pickup:read","pickup:status","pickup:delete","hours:read","hours:write","reports:export","reports:send"]),
-  colleague: new Set(["pickup:create","pickup:read","pickup:status"]),
+  colleague: new Set(["pickup:create","pickup:read","pickup:status","pickup:delete"]),
   accountant: new Set(["hours:read","reports:export"])
 };
 export function can(role: Role, permission: Permission): boolean {

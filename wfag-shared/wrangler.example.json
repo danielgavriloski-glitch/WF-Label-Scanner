@@ -1,5 +1,5 @@
 {
-  "name": "wfag-shared",
+  "name": "wfag-access-pilot",
   "main": "dist/server/index.js",
   "compatibility_date": "2026-11-01",
   "workers_dev": true,
@@ -7,7 +7,7 @@
   "assets": {"directory": "dist/public", "binding": "ASSETS", "run_worker_first": true},
   "d1_databases": [{
     "binding": "DB",
-    "database_name": "wfag-shared",
+    "database_name": "REUSE_EXISTING_WFAG_DATABASE",
     "database_id": "00000000-0000-0000-0000-000000000000",
     "migrations_dir": "migrations"
   }],

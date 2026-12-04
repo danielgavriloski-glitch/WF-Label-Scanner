@@ -9,6 +9,7 @@ if (signingPropsFile.exists()) {
 android {
     namespace 'mk.workfashion.personal'
     compileSdk 35
+    testBuildType project.findProperty('wfagTestBuildType') ?: 'debug'
     defaultConfig {
         applicationId 'mk.workfashion.personal'
         minSdk 26
@@ -60,11 +61,27 @@ android {
                 signingConfig signingConfigs.wfagRelease
             }
         }
+        standalone {
+            initWith release
+            applicationIdSuffix '.standalone'
+            versionNameSuffix '-standalone'
+            manifestPlaceholders = [appLabel: 'WFAG · Нова апликација']
+            matchingFallbacks = ['release']
+        }
     }
 
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_1_8
         targetCompatibility JavaVersion.VERSION_1_8
+    }
+}
+
+androidComponents {
+    onVariants(selector().withBuildType('standalone')) { variant ->
+        variant.outputs.each { output ->
+            output.versionCode.set(38)
+            output.versionName.set('3.7.8-standalone')
+        }
     }
 }
 

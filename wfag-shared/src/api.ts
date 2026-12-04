@@ -21,20 +21,29 @@ const status = (x:unknown)=>{
 };
 const calendarDay = (x:unknown)=>{
  const s=text(x,10,true),d=new Date(s+'T00:00:00Z');
- if(!/^20\d\d-\d\d-\d\d$/.test(s)||!Number.isFinite(+d)||d.toISOString().slice(0,10)!==s)throw new HttpError(400,'Невалиден датум.');
+ if(!/^(20\d\d|2100)-\d\d-\d\d$/.test(s)||!Number.isFinite(+d)||d.toISOString().slice(0,10)!==s)throw new HttpError(400,'Невалиден датум.');
  return s;
 };
-const OWNER='wfag-owner',SESSION_SECONDS=30*86400;
-const sessionToken=(r:Request)=>(r.headers.get('cookie')||'').match(/(?:^|;\s*)__Host-wfag=([a-f0-9]{64})(?:;|$)/)?.[1];
-const cookie=(token:string,age=SESSION_SECONDS)=>'__Host-wfag='+token+'; Path=/; Max-Age='+age+'; Secure; HttpOnly; SameSite=Strict';
-function authResponse(body:unknown,token:string,age?:number){
- const r=json(body);r.headers.set('set-cookie',cookie(token,age));return r;
+const OWNER='wfag-owner',OWNER_SECONDS=30*86400,MEMBER_SECONDS=365*86400;
+const sessionAge=(who:string)=>who===OWNER?OWNER_SECONDS:MEMBER_SECONDS;
+const appRole=(r:Request):'accountant'|'colleague'|undefined=>{
+ const role=r.headers.get('x-wfag-role');
+ if(role===null)return undefined;
+ if(role!=='accountant'&&role!=='colleague')throw new HttpError(400,'Невалиден пристап.');
+ return role;
+};
+const cookieName=(role?:string)=>'__Host-wfag'+(role?'-'+role:'');
+const cookieToken=(r:Request,role?:string)=>(r.headers.get('cookie')||'').match(new RegExp('(?:^|;\\s*)'+cookieName(role)+'=([a-f0-9]{64})(?:;|$)'))?.[1];
+const sessionToken=(r:Request)=>cookieToken(r,appRole(r))||cookieToken(r);
+const cookie=(token:string,age=OWNER_SECONDS,role?:string)=>cookieName(role)+'='+token+'; Path=/; Max-Age='+age+'; Secure; HttpOnly; SameSite=Strict';
+function authResponse(body:unknown,token:string,age?:number,role?:string){
+ const r=json(body);r.headers.set('set-cookie',cookie(token,age,role));return r;
 }
 async function session(e:Env,who:string){
  const token=randomToken();
  await e.DB.batch([
   sql(e,'DELETE FROM sessions WHERE expires<=?',Date.now()),
-  sql(e,'INSERT INTO sessions VALUES(?,?,?)',await digest(token),who,Date.now()+SESSION_SECONDS*1000),
+  sql(e,'INSERT INTO sessions VALUES(?,?,?)',await digest(token),who,Date.now()+sessionAge(who)*1000),
  ]);
  return token;
 }
@@ -44,9 +53,14 @@ async function actor(r:Request,env:Env):Promise<Actor>{
  if(!token)throw new HttpError(401,'Најави се за да продолжиш.');
  const who=await sql(env,'SELECT user_id FROM sessions WHERE digest=? AND expires>?',await digest(token),Date.now()).first<{user_id:string}>();
  if(!who)throw new HttpError(401,'Сесијата е истечена. Најави се повторно.');
- if(who.user_id===OWNER)return {id:OWNER,email:env.WFAG_OWNER_EMAIL,role:'owner'};
+ const wanted=appRole(r);
+ if(who.user_id===OWNER){
+  if(wanted)throw new HttpError(401,'Внеси го кодот за овој пристап.');
+  return {id:OWNER,email:env.WFAG_OWNER_EMAIL,role:'owner'};
+ }
  const member=await sql(env,'SELECT email,role FROM members WHERE user_id=?',who.user_id).first<{email:string;role:Role}>();
  if(!member)throw new HttpError(403,'Пристапот е повлечен.');
+ if(wanted&&member.role!==wanted)throw new HttpError(401,'Внеси го кодот за овој пристап.');
  return {id:who.user_id,...member};
 }
 async function data(r:Request,max=140_000,device=false):Promise<Payload>{
@@ -70,48 +84,171 @@ function legacyPickup(input:unknown){
  if(!/^cargo_[a-z0-9_]+$/.test(id)||!Object.hasOwn(legacyMap,type))throw new HttpError(400,'Невалиден товар.');
  return {id,location:text(p.location,500)||company,description:text(p.goods,2000)||company,status:legacyMap[type],company};
 }
+const object=(input:unknown):Payload=>{
+ if(typeof input!=='object'||input===null||Array.isArray(input))throw new HttpError(400,'Невалиден запис.');
+ return input as Payload;
+};
+const MAX_HISTORY_MINUTES=37000*1440;
+const number=(x:unknown,min=0,max=2880)=>{
+ if(!Number.isSafeInteger(x)||Number(x)<min||Number(x)>max)throw new HttpError(400,'Невалидни минути.');
+ return Number(x);
+};
+const time=(x:unknown)=>{const s=text(x,5);if(s&&!/^([01]\d|2[0-3]):[0-5]\d$/.test(s))throw new HttpError(400,'Невалиден час.');return s;};
+const literal=(x:unknown,limit:number)=>{text(x,limit);return x===undefined?'':String(x);};
+const boolean=(x:unknown)=>{if(typeof x!=='boolean')throw new HttpError(400,'Невалидна поставка.');return x;};
+function trip(input:unknown){
+ const t=object(input),result:Payload={id:text(t.id,80,true),date:calendarDay(t.date),departure:time(t.departure),arrivalDate:calendarDay(t.arrivalDate),arrival:time(t.arrival),
+  travel:number(t.travel,0,MAX_HISTORY_MINUTES),plannedMinutes:number(t.plannedMinutes,0,MAX_HISTORY_MINUTES),note:literal(t.note,500)};
+ if(!result.departure)throw new HttpError(400,'Недостасува поаѓање.');
+ if(t.workStart!==undefined)result.workStart=time(t.workStart);
+ for(const key of ['pending','planned','future'])if(t[key]!==undefined)result[key]=boolean(t[key]);
+ return result;
+}
 function hour(input:unknown) {
- if(typeof input!=='object'||input===null)throw new HttpError(400,'Невалиден запис.');
- const r=input as Payload;
- const mins=(x:unknown)=>{if(!Number.isSafeInteger(x)||Number(x)<0||Number(x)>2880)throw new HttpError(400,'Невалидни минути.');return Number(x);};
- const time=(x:unknown)=>{const s=text(x,5);if(s&&!/^([01]\d|2[0-3]):[0-5]\d$/.test(s))throw new HttpError(400,'Невалиден час.');return s;};
- return {day:calendarDay(r.day),type:text(r.type,80,true),start:time(r.start),end:time(r.end),overnight:r.overnight===true,
-   worked:mins(r.worked),regular:mins(r.regular),overtime:mins(r.overtime),travel:mins(r.travel),pause:mins(r.pause),credit:mins(r.credit),shortfall:mins(r.shortfall??0),compDebit:mins(r.compDebit??0),auto:r.auto===true,note:text(r.note,500)};
+ const r=object(input);
+ const result:Payload={day:calendarDay(r.day),type:text(r.type,80,true),start:time(r.start),end:time(r.end),overnight:r.overnight===true,
+  worked:number(r.worked,0,MAX_HISTORY_MINUTES),regular:number(r.regular,0,MAX_HISTORY_MINUTES),overtime:number(r.overtime,0,MAX_HISTORY_MINUTES),travel:number(r.travel,0,MAX_HISTORY_MINUTES),pause:number(r.pause,0,1440),credit:number(r.credit),
+  shortfall:number(r.shortfall??0),compDebit:number(r.compDebit??0),auto:r.auto===true,note:literal(r.note,1500)};
+ if(r.typeCode!==undefined)result.typeCode=text(r.typeCode,40,true);
+ for(const key of ['covered','scheduled','future','pausePaid','pendingTripReview'])if(r[key]!==undefined)result[key]=boolean(r[key]);
+ for(const key of ['expected','expectedElapsed','planWork','planCredit'])if(r[key]!==undefined)result[key]=number(r[key],0,MAX_HISTORY_MINUTES);
+ if(r.trips!==undefined){
+  if(!Array.isArray(r.trips)||r.trips.length>1440)throw new HttpError(400,'Невалидни патувања.');
+  result.trips=r.trips.map(trip);
+ }
+ return result;
+}
+function accountingMetadata(input:unknown){
+ const v=object(input),s=object(v.settings),c=object(v.coverage),leave=object(v.leaveByYear);
+ if(v.schemaVersion!==2)throw new HttpError(400,'Непозната верзија на извештајот.');
+ const asOf=text(v.asOf,30,true);
+ if(!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(asOf)||!Number.isFinite(Date.parse(asOf)))throw new HttpError(400,'Невалидно време на извештајот.');
+ const coverage={from:calendarDay(c.from),to:calendarDay(c.to)},trackStart=calendarDay(v.trackStart);
+ if(coverage.from>coverage.to||coverage.from!==trackStart)throw new HttpError(400,'Невалиден опфат на историјата.');
+ if(!Array.isArray(s.workdays)||!s.workdays.length||s.workdays.length>7||s.workdays.some(x=>!Number.isInteger(x)||x<0||x>6)||new Set(s.workdays).size!==s.workdays.length)throw new HttpError(400,'Невалиден распоред.');
+ const settings={dayMinutes:number(s.dayMinutes,1,1440),weekMinutes:number(s.weekMinutes,1,10080),workdays:s.workdays,start:time(s.start),end:time(s.end),breaksIncluded:boolean(s.breaksIncluded)};
+ const leaveByYear:Record<string,Payload>={};
+ if(Object.keys(leave).length>101)throw new HttpError(400,'Предолга историја на одмори.');
+ for(const [year,value] of Object.entries(leave)){
+  if(!/^(20\d\d|2100)$/.test(year))throw new HttpError(400,'Невалидна година.');
+  const l=object(value),out:Payload={isSet:boolean(l.isSet)};
+  for(const key of ['annual','carry','previous','total','used','planned','sick','balance','available']){
+   const n=l[key];if(typeof n!=='number'||!Number.isFinite(n)||Math.abs(n)>100_000)throw new HttpError(400,'Невалидна состојба на одмор.');out[key]=n;
+  }
+  leaveByYear[year]=out;
+ }
+ return {schemaVersion:2,asOf,trackStart,name:text(v.name,120),company:text(v.company,120),coverage,settings,leaveByYear};
+}
+// One SELECT gives metadata and rows from the same database snapshot. A publish
+// between separate SELECTs must never pair a new total with an old daily table.
+const metadataSql=`SELECT COALESCE(
+ (SELECT json_set(payload,'$.revision',revision,'$.syncedAt',synced_at,'$.count',(SELECT COUNT(*) FROM hours)) FROM hours_metadata WHERE singleton=1),
+ (SELECT json_object('schemaVersion',1,'asOf',NULL,'syncedAt',NULL,'revision',COALESCE(MAX(revision),0),'count',COUNT(*),'coverage',json_object('from',MIN(day),'to',MAX(day))) FROM hours)
+) AS payload`;
+async function readHours(e:Env,from:string,to:string){
+ const entries=await sql(e,`SELECT 0 AS kind,'' AS day,payload FROM (${metadataSql}) UNION ALL SELECT 1 AS kind,day,payload FROM hours WHERE day>=? AND day<=? ORDER BY kind,day`,from,to).all<{kind:number;payload:string}>();
+ return {metadata:JSON.parse(entries.results[0].payload),rows:entries.results.slice(1).map(x=>JSON.parse(x.payload))};
+}
+async function publishHours(e:Env,b:Payload,rows:Payload[],revision:number){
+ const snapshot=object(b.snapshot),part=number(snapshot.part,0,36999),parts=number(snapshot.parts,1,37000),totalRows=number(snapshot.totalRows,1,37000);
+ if(part>=parts||parts>totalRows||rows.length===0)throw new HttpError(400,'Невалиден пакет од историјата.');
+ const required=['typeCode','covered','scheduled','future','expected','expectedElapsed','planWork','planCredit','pausePaid','pendingTripReview','trips'];
+ if(rows.some(row=>required.some(key=>row[key]===undefined)))throw new HttpError(400,'Недостасуваат детали од дневниот извештај.');
+ const meta=b.metadata===undefined?null:JSON.stringify(accountingMetadata(b.metadata));
+ if(part===0&&!meta)throw new HttpError(400,'Недостасуваат поставките за извештајот.');
+ const active=await sql(e,'SELECT revision FROM sync_state WHERE name=?','hours_snapshot').first<{revision:number}>();
+ if(active&&revision<=active.revision)return {processed:0,committed:revision===active.revision,stale:revision<active.revision,revision:active.revision};
+ const newest=await sql(e,'SELECT MAX(revision) AS revision FROM hours').first<{revision:number|null}>();
+ if(newest?.revision&&revision<newest.revision)throw new HttpError(409,'Постои понова историја. Синхронизирај повторно.');
+ const expires=Date.now()-86400000;
+ await e.DB.batch([
+  sql(e,'DELETE FROM hours_sync_rows WHERE revision IN(SELECT revision FROM hours_sync_batches WHERE created_at<?)',expires),
+  sql(e,'DELETE FROM hours_sync_parts WHERE revision IN(SELECT revision FROM hours_sync_batches WHERE created_at<?)',expires),
+  sql(e,'DELETE FROM hours_sync_batches WHERE created_at<?',expires),
+  sql(e,'INSERT OR IGNORE INTO hours_sync_batches(revision,parts,total_rows,metadata,created_at) VALUES(?,?,?,?,?)',revision,parts,totalRows,meta,Date.now()),
+ ]);
+ const batch=await sql(e,'SELECT parts,total_rows,metadata FROM hours_sync_batches WHERE revision=?',revision).first<{parts:number;total_rows:number;metadata:string|null}>();
+ if(!batch||batch.parts!==parts||batch.total_rows!==totalRows||(meta&&batch.metadata&&meta!==batch.metadata))throw new HttpError(409,'Пакетите не се од иста верзија. Синхронизирај повторно.');
+ if(meta&&!batch.metadata)await sql(e,'UPDATE hours_sync_batches SET metadata=? WHERE revision=? AND metadata IS NULL',meta,revision).run();
+ if(meta){
+  const accepted=await sql(e,'SELECT metadata FROM hours_sync_batches WHERE revision=?',revision).first<{metadata:string|null}>();
+  if(accepted&&accepted.metadata!==meta)throw new HttpError(409,'Поставките се од различна верзија. Синхронизирај повторно.');
+ }
+ const serialized=rows.map(x=>JSON.stringify(x)),hash=await digest(JSON.stringify(serialized));
+ await e.DB.batch([
+  sql(e,"INSERT OR IGNORE INTO hours_sync_parts SELECT ?,?,? WHERE EXISTS(SELECT 1 FROM hours_sync_batches WHERE revision=?) AND ? > COALESCE((SELECT revision FROM sync_state WHERE name='hours_snapshot'),0)",revision,part,hash,revision,revision),
+  ...rows.map((x,i)=>sql(e,'INSERT OR IGNORE INTO hours_sync_rows SELECT ?,?,? WHERE EXISTS(SELECT 1 FROM hours_sync_parts WHERE revision=? AND part=? AND digest=?) AND EXISTS(SELECT 1 FROM hours_sync_batches WHERE revision=?)',revision,x.day,serialized[i],revision,part,hash,revision)),
+ ]);
+ const stored=await sql(e,'SELECT digest FROM hours_sync_parts WHERE revision=? AND part=?',revision,part).first<{digest:string}>();
+ if(stored?.digest!==hash){
+  const published=await sql(e,'SELECT revision FROM sync_state WHERE name=?','hours_snapshot').first<{revision:number}>();
+  if(published&&published.revision>=revision)return {processed:0,committed:published.revision===revision,stale:published.revision>revision,revision:published.revision};
+  throw new HttpError(409,'Повторениот пакет содржи различни податоци. Синхронизирај повторно.');
+ }
+ const progress=await sql(e,'SELECT (SELECT COUNT(*) FROM hours_sync_parts WHERE revision=?) AS parts,(SELECT COUNT(*) FROM hours_sync_rows WHERE revision=?) AS rows,metadata FROM hours_sync_batches WHERE revision=?',revision,revision,revision).first<{parts:number;rows:number;metadata:string|null}>();
+ if(progress?.parts!==parts)return {processed:rows.length,committed:false,revision};
+ if(progress.rows!==totalRows||!progress.metadata)throw new HttpError(409,'Историјата е нецелосна. Претходните часови не се променети.');
+ const source=JSON.parse(progress.metadata),coverage=source.coverage;
+ const days=(Date.parse(coverage.to+'T00:00:00Z')-Date.parse(coverage.from+'T00:00:00Z'))/86400000+1;
+ const bounds=await sql(e,'SELECT MIN(day) AS first,MAX(day) AS last FROM hours_sync_rows WHERE revision=?',revision).first<{first:string;last:string}>();
+ if(days!==totalRows||bounds?.first!==coverage.from||bounds?.last!==coverage.to)throw new HttpError(409,'Недостасуваат денови во историјата. Претходните часови не се променети.');
+ const token=randomToken(),at=now();
+ // D1 batch is transactional. The commit token prevents a late concurrent
+ // request from clearing newer rows or publishing only part of the history.
+ await e.DB.batch([
+  sql(e,"UPDATE hours_sync_batches SET commit_token=? WHERE revision=? AND commit_token IS NULL AND ? > COALESCE((SELECT revision FROM sync_state WHERE name='hours_snapshot'),0) AND ? >= COALESCE((SELECT MAX(revision) FROM hours),0)",token,revision,revision,revision),
+  sql(e,'DELETE FROM hours WHERE EXISTS(SELECT 1 FROM hours_sync_batches WHERE revision=? AND commit_token=?)',revision,token),
+  sql(e,'INSERT INTO hours SELECT day,payload,revision FROM hours_sync_rows WHERE revision=? AND EXISTS(SELECT 1 FROM hours_sync_batches WHERE revision=? AND commit_token=?)',revision,revision,token),
+  sql(e,'INSERT INTO hours_metadata SELECT 1,metadata,revision,? FROM hours_sync_batches WHERE revision=? AND commit_token=? ON CONFLICT(singleton) DO UPDATE SET payload=excluded.payload,revision=excluded.revision,synced_at=excluded.synced_at WHERE excluded.revision>hours_metadata.revision',at,revision,token),
+  sql(e,"INSERT INTO sync_state SELECT 'hours_snapshot',revision FROM hours_sync_batches WHERE revision=? AND commit_token=? ON CONFLICT(name) DO UPDATE SET revision=excluded.revision WHERE excluded.revision>sync_state.revision",revision,token),
+  sql(e,"DELETE FROM hours_sync_rows WHERE revision<=COALESCE((SELECT revision FROM sync_state WHERE name='hours_snapshot'),0)"),
+  sql(e,"DELETE FROM hours_sync_parts WHERE revision<=COALESCE((SELECT revision FROM sync_state WHERE name='hours_snapshot'),0)"),
+  sql(e,"DELETE FROM hours_sync_batches WHERE revision<=COALESCE((SELECT revision FROM sync_state WHERE name='hours_snapshot'),0)"),
+ ]);
+ const result=await sql(e,'SELECT revision FROM sync_state WHERE name=?','hours_snapshot').first<{revision:number}>();
+ if(!result||result.revision<revision)throw new HttpError(409,'Постои понова верзија. Синхронизирај повторно.');
+ return {processed:rows.length,committed:result.revision===revision,stale:result.revision>revision,revision:result.revision};
 }
 
 export async function handleApi(r:Request,e:Env):Promise<Response>{
  try {
   const u=new URL(r.url),p=u.pathname,m=r.method;
   if(p==='/api/login'&&m==='POST'){
-   const b=await data(r,4096),key=text(b.key,70,true);
+   const b=await data(r,4096),key=text(b.key,70,true),wanted=appRole(r);
    if(!/^[a-f0-9]{64}$/.test(key))throw new HttpError(401,'Провери го личниот код.');
    const hash=await digest(key);
    if(e.WFAG_OWNER_KEY_SHA256&&equal(hash,e.WFAG_OWNER_KEY_SHA256)){
+    if(wanted)throw new HttpError(401,'Внеси го кодот за овој пристап.');
     return authResponse({role:'owner'},await session(e,OWNER));
    }
    const member=await sql(e,'SELECT m.user_id,m.role FROM members m JOIN login_keys k ON k.user_id=m.user_id WHERE k.digest=?',hash).first<{user_id:string;role:Role}>();
    if(!member)throw new HttpError(401,'Провери го личниот код.');
-   return authResponse({role:member.role},await session(e,member.user_id));
+   if(wanted&&member.role!==wanted)throw new HttpError(401,'Овој код е за друг пристап. Внеси го соодветниот код.');
+   return authResponse({role:member.role},await session(e,member.user_id),MEMBER_SECONDS,wanted);
   }
   if(p==='/api/logout'&&m==='POST'){
-   await data(r,4096);const token=sessionToken(r);
+   await data(r,4096);await actor(r,e);const token=sessionToken(r);
    if(token)await sql(e,'DELETE FROM sessions WHERE digest=?',await digest(token)).run();
-   return authResponse({ok:true},'',0);
+   return authResponse({ok:true},'',0,appRole(r));
   }
   if(p==='/api/invite/accept'&&m==='POST'){
-   const b=await data(r,4096),token=text(b.token,90,true),name=text(b.name,120,true);
+   const b=await data(r,4096),token=text(b.token,90,true),name=text(b.name,120);
    if(!/^[a-f0-9]{64}$/.test(token))throw new HttpError(400,'Невалиден код.');
-   const key=await digest(token), id=crypto.randomUUID(), loginKey=randomToken(), loginDigest=await digest(loginKey), t=Date.now();
+   const key=await digest(token), id=crypto.randomUUID(), loginKey=randomToken(), loginDigest=await digest(loginKey), t=Date.now(),wanted=appRole(r);
+   if(wanted){
+    const invited=await sql(e,'SELECT role FROM invitations WHERE digest=? AND expires>? AND claimed_by IS NULL',key,t).first<{role:Role}>();
+    if(invited&&invited.role!==wanted)throw new HttpError(403,'Поканата е за другиот пристап.');
+   }
    await e.DB.batch([
     sql(e,'UPDATE invitations SET claimed_by=? WHERE digest=? AND expires>? AND claimed_by IS NULL',id,key,t),
-    sql(e,'INSERT INTO members(user_id,email,role) SELECT ?,?,role FROM invitations WHERE digest=? AND claimed_by=?',id,name,key,id),
+    sql(e,`INSERT INTO members(user_id,email,role) SELECT ?,CASE WHEN ?<>'' THEN ? WHEN role='accountant' THEN 'Сметководство' ELSE 'Царина и роба' END,role FROM invitations WHERE digest=? AND claimed_by=?`,id,name,name,key,id),
     sql(e,'INSERT INTO login_keys(digest,user_id) SELECT ?,user_id FROM members WHERE user_id=?',loginDigest,id),
    ]);
    const actual=await sql(e,'SELECT role FROM members WHERE user_id=?',id).first<{role:Role}>();
    if(!actual)throw new HttpError(410,'Линкот е искористен или истечен.');
-   return authResponse({role:actual.role,loginKey},await session(e,id));
+   return authResponse({role:actual.role,loginKey},await session(e,id),MEMBER_SECONDS,wanted);
   }
-  const deviceRoutes=['/api/hours/sync','/api/pickups/import','/api/device/status'];
+  const deviceRoutes=['/api/hours/sync','/api/pickups/import','/api/device/status','/api/device/invites','/api/device/password','/api/device/pickups'];
   let a:Actor,device=false;
   const bearer=r.headers.get('authorization');
   if(bearer&&deviceRoutes.includes(p)){
@@ -122,24 +259,75 @@ export async function handleApi(r:Request,e:Env):Promise<Response>{
   }else a=await actor(r,e);
   const allow=(perm:Parameters<typeof can>[1])=>{if(!can(a.role,perm))throw new HttpError(403,'Немаш пристап до овој дел.');};
   const owner=()=>{if(a.role!=='owner')throw new HttpError(403,'Само сопственикот има пристап.');};
-  if(p==='/api/device/status'&&m==='GET'){owner();return json({ok:true});}
+  if(p==='/api/device/status'&&m==='GET'){owner();return json({ok:true,hoursSnapshotVersion:2,sharedPickupsVersion:1});}
+  if(p==='/api/device/activate'&&m==='POST'){
+   owner();const b=await data(r,4096),proof=text(b.proof,64,true);
+   if(!/^[a-f0-9]{64}$/.test(proof))throw new HttpError(400,'Неважечко барање за поврзување.');
+   await sql(e,'INSERT OR IGNORE INTO devices VALUES(?,?,?)',proof,now(),Date.now()+365*86400000).run();
+   return json({ok:true},201);
+  }
   if(p==='/api/device'&&m==='POST'){
    owner();await data(r);const token=randomToken();
    await e.DB.batch([sql(e,'DELETE FROM devices'),sql(e,'INSERT INTO devices VALUES(?,?,?)',await digest(token),now(),Date.now()+365*86400000)]);
    return json({token},201);
   }
   if(p==='/api/device'&&m==='DELETE'){owner();await data(r);await sql(e,'DELETE FROM devices').run();return json({ok:true});}
-  if(p==='/api/me'&&m==='GET')return json({role:a.role,email:a.email});
+  if(p==='/api/me'&&m==='GET'){
+   const result={role:a.role,email:a.email},token=sessionToken(r),wanted=appRole(r);
+   if(a.role!=='owner'&&token){
+    const t=Date.now(),extended=await sql(e,'UPDATE sessions SET expires=? WHERE digest=? AND user_id=? AND expires>? AND expires<?',t+MEMBER_SECONDS*1000,await digest(token),a.id,t,t+180*86400000).run();
+    if(extended.meta.changes===1||(wanted&&!cookieToken(r,wanted)))return authResponse(result,token,MEMBER_SECONDS,wanted);
+   }
+   return json(result);
+  }
   if(p==='/api/members'&&m==='GET'){owner();return json((await sql(e,'SELECT user_id,email,role FROM members ORDER BY email').all()).results);}
+  if((p==='/api/members/password'||p==='/api/device/password')&&m==='POST'){
+   owner();
+   if(p==='/api/device/password'&&!device)throw new HttpError(403,'Поврзи го сопственичкиот телефон.');
+   const b=await data(r,4096,device);
+   let id:string;
+   if(device){
+    const role=b.role;if(role!=='colleague'&&role!=='accountant')throw new HttpError(400,'Невалидна улога.');
+    const matches=(await sql(e,'SELECT user_id FROM members WHERE role=? LIMIT 2',role).all<{user_id:string}>()).results;
+    if(matches.length>1)throw new HttpError(409,'Постојат повеќе пристапи за оваа улога. Избери го точниот во споделениот WFAG.');
+    if(matches.length===1)id=matches[0].user_id;
+    else{
+     // Fixed role id makes simultaneous first-copy requests idempotent. This
+     // occurs only after the owner explicitly asks the phone to create a code.
+     id='wfag-shared-'+role;
+     await e.DB.batch([
+      sql(e,'INSERT OR IGNORE INTO members(user_id,email,role) VALUES(?,?,?)',id,role==='accountant'?'Сметководство':'Царина и роба',role),
+      sql(e,"INSERT INTO events(kind,subject,actor,detail,at) SELECT 'member_created',?,?,?,? WHERE changes()=1",id,a.id,JSON.stringify({role}),now()),
+     ]);
+    }
+   }else id=text(b.id,64,true);
+   const member=await sql(e,'SELECT role FROM members WHERE user_id=?',id).first<{role:Role}>();
+   if(!member)throw new HttpError(404,'Овој пристап повеќе не постои.');
+   const password=randomToken();
+   await e.DB.batch([
+    ...(device?[]:[sql(e,'DELETE FROM login_keys WHERE user_id=?',id)]),
+    sql(e,'INSERT INTO login_keys(digest,user_id) SELECT ?,user_id FROM members WHERE user_id=?',await digest(password),id),
+    event(e,device?'member_code_created':'member_password_replaced',id,a.id,{role:member.role}),
+   ]);
+   return json({password,role:member.role,link:u.origin+'/'},201);
+  }
   if(p==='/api/members/revoke'&&m==='POST'){owner();const b=await data(r);const id=text(b.id,200,true);await e.DB.batch([sql(e,'DELETE FROM sessions WHERE user_id=?',id),sql(e,'DELETE FROM login_keys WHERE user_id=?',id),sql(e,'DELETE FROM members WHERE user_id=?',id),event(e,'member_revoked',id,a.id,{})]);return json({ok:true});}
-  if(p==='/api/invites'&&m==='POST'){
-   owner();const b=await data(r),role=b.role;if(role!=='colleague'&&role!=='accountant')throw new HttpError(400,'Невалидна улога.');
+  if((p==='/api/invites'||p==='/api/device/invites')&&m==='POST'){
+   owner();if(p==='/api/device/invites'&&!device)throw new HttpError(403,'Поврзи го сопственичкиот телефон.');const b=await data(r,4096,device),role=b.role;if(role!=='colleague'&&role!=='accountant')throw new HttpError(400,'Невалидна улога.');
    const token=randomToken();
    await sql(e,'INSERT INTO invitations(digest,role,expires) VALUES(?,?,?)',await digest(token),role,Date.now()+7*86400000).run();
    return json({link:u.origin+'/#invite='+token},201);
   }
   if(p==='/api/pickups'&&m==='GET'){
    allow('pickup:read');return json((await sql(e,'SELECT id,location,description,contact,notes,status,created_by,created_at,updated_at FROM pickups WHERE deleted_at IS NULL ORDER BY updated_at DESC').all()).results);
+  }
+  if(p==='/api/device/pickups'&&m==='GET'){
+   if(!device)throw new HttpError(403,'Поврзи го сопственичкиот телефон.');
+   const after=text(u.searchParams.get('after')??'',100);
+   if(after&&!/^[a-z0-9_-]{1,100}$/.test(after))throw new HttpError(400,'Невалидна страница на роба.');
+   const found=(await sql(e,'SELECT id,location,description,contact,notes,status,created_by,created_at,updated_at,deleted_at FROM pickups WHERE id>? ORDER BY id LIMIT 101',after).all<{id:string}>()).results;
+   const items=found.slice(0,100);
+   return json({items,nextCursor:found.length>100?items[items.length-1].id:null});
   }
   if(p==='/api/pickups'&&m==='POST'){
    allow('pickup:create');const b=await data(r),id=crypto.randomUUID(),t=now();
@@ -157,35 +345,55 @@ export async function handleApi(r:Request,e:Env):Promise<Response>{
    return json({processed:all.length});
   }
   const change=p.match(/^\/api\/pickups\/([a-z0-9_-]{1,100})$/);
-  if(change&&m==='PATCH'){
-   allow('pickup:status');const b=await data(r),id=change[1],s=status(b.status),before=text(b.updatedAt,30,true),t=now();
-   await e.DB.batch([
+  const deviceChange=p==='/api/device/pickups'&&m==='POST';
+  if((change&&m==='PATCH')||deviceChange){
+   if(deviceChange&&!device)throw new HttpError(403,'Поврзи го сопственичкиот телефон.');
+   allow('pickup:status');const b=await data(r,4096,device),id=deviceChange?text(b.id,100,true):change![1],s=status(b.status),before=text(b.updatedAt,30,true);
+   if(!/^[a-z0-9_-]{1,100}$/.test(id))throw new HttpError(400,'Невалиден товар.');
+   const revision=Date.parse(before);
+   if(!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(before)||!Number.isFinite(revision))throw new HttpError(400,'Невалидна верзија на товарот.');
+   // Time is also the optimistic concurrency token. A successful switch must
+   // advance it even if the preceding write happened in the same millisecond.
+   const t=new Date(Math.max(Date.now(),revision+1)).toISOString();
+   const [,update]=await e.DB.batch([
     sql(e,"INSERT INTO events(kind,subject,actor,detail,at) SELECT 'pickup_status',id,?,json_object('old',status,'new',?),? FROM pickups WHERE id=? AND deleted_at IS NULL AND updated_at=? AND status<>?",a.email,s,t,id,before,s),
     sql(e,'UPDATE pickups SET status=?,updated_at=? WHERE id=? AND deleted_at IS NULL AND updated_at=? AND status<>?',s,t,id,before,s),
    ]);
+   if((update as {meta?:{changes?:number}})?.meta?.changes===1)return json({status:s,updated_at:t});
    const latest=await sql(e,'SELECT status,updated_at FROM pickups WHERE id=? AND deleted_at IS NULL',id).first<{status:string;updated_at:string}>();
    if(!latest)throw new HttpError(404,'Товарот не постои.');
-   if(latest.status!==s)throw new HttpError(409,'Во меѓувреме статусот е изменет. Освежи ја листата.');
+   if(latest.updated_at!==before||latest.status!==s)throw new HttpError(409,'Во меѓувреме статусот е изменет. Освежи ја листата.');
    return json(latest);
   }
   if(change&&m==='DELETE'){
-   allow('pickup:delete');await data(r);const id=change[1],t=now();
-   await e.DB.batch([sql(e,'UPDATE pickups SET deleted_at=? WHERE id=? AND deleted_at IS NULL',t,id),sql(e,"INSERT INTO events(kind,subject,actor,detail,at) SELECT 'pickup_deleted',?,?,'{}',? WHERE changes()=1",id,a.email,t)]);
+   allow('pickup:delete');await data(r);const id=change[1];
+   const before=await sql(e,'SELECT updated_at,deleted_at FROM pickups WHERE id=?',id).first<{updated_at:string;deleted_at:string|null}>();
+   if(!before||before.deleted_at)return json({ok:true});
+   const t=new Date(Math.max(Date.now(),Date.parse(before.updated_at)+1)).toISOString();
+   const [deleted]=await e.DB.batch([sql(e,'UPDATE pickups SET deleted_at=?,updated_at=? WHERE id=? AND deleted_at IS NULL AND updated_at=?',t,t,id,before.updated_at),sql(e,"INSERT INTO events(kind,subject,actor,detail,at) SELECT 'pickup_deleted',?,?,'{}',? WHERE changes()=1",id,a.email,t)]);
+   if((deleted as {meta?:{changes?:number}})?.meta?.changes!==1&&await sql(e,'SELECT id FROM pickups WHERE id=? AND deleted_at IS NULL',id).first())throw new HttpError(409,'Товарот е изменет во меѓувреме. Освежи ја листата пред бришење.');
    return json({ok:true});
   }
   if(p==='/api/events'&&m==='GET'){owner();const events=await sql(e,'SELECT * FROM events ORDER BY seq DESC LIMIT 150').all();return json(events.results);}
+  if(p==='/api/hours/meta'&&m==='GET'){
+   allow('hours:read');const row=await sql(e,metadataSql).first<{payload:string}>();return json(JSON.parse(row!.payload));
+  }
   if(p==='/api/hours'&&m==='GET'){
    allow('hours:read');const from=calendarDay(u.searchParams.get('from')),to=calendarDay(u.searchParams.get('to'));
    if(from>to)throw new HttpError(400,'Крајниот датум е пред почетокот.');
-   const rows=await sql(e,'SELECT payload FROM hours WHERE day>=? AND day<=? ORDER BY day',from,to).all<{payload:string}>();
-   return json(rows.results.map(x=>JSON.parse(x.payload)));
+   const result=await readHours(e,from,to);
+   return json(u.searchParams.get('includeMetadata')==='1'?result:result.rows);
   }
   if(p==='/api/hours/sync'&&m==='POST'){
    allow('hours:write');const b=await data(r,140_000,device),rev=b.revision;
    if(!Number.isSafeInteger(rev)||Number(rev)<1||!Array.isArray(b.rows)||b.rows.length>80)throw new HttpError(400,'Невалидно ажурирање.');
    const rows=b.rows.map(hour);
    if(new Set(rows.map(x=>x.day)).size!==rows.length)throw new HttpError(400,'Датумите се повторуваат.');
-   if(rows.length)await e.DB.batch(rows.map(x=>sql(e,'INSERT INTO hours VALUES(?,?,?) ON CONFLICT(day) DO UPDATE SET payload=excluded.payload,revision=excluded.revision WHERE excluded.revision>hours.revision',x.day,JSON.stringify(x),rev)));
+   if(b.snapshot!==undefined)return json(await publishHours(e,b,rows,Number(rev)));
+   // Old phones remain supported until the first complete v2 snapshot. After
+   // that, do not silently replace rich reports with incomplete legacy rows.
+   if(await sql(e,'SELECT revision FROM sync_state WHERE name=?','hours_snapshot').first())throw new HttpError(409,'Користи ја надградената WFAG апликација за целосна синхронизација.');
+   if(rows.length)await e.DB.batch(rows.map(x=>sql(e,"INSERT INTO hours SELECT ?,?,? WHERE NOT EXISTS(SELECT 1 FROM sync_state WHERE name='hours_snapshot') ON CONFLICT(day) DO UPDATE SET payload=excluded.payload,revision=excluded.revision WHERE excluded.revision>hours.revision",x.day,JSON.stringify(x),rev)));
    return json({processed:rows.length});
   }
   if(p==='/api/reports/status'&&m==='GET'){
@@ -210,9 +418,9 @@ export async function handleApi(r:Request,e:Env):Promise<Response>{
    let w;try{w=monthWindow(at,month);}catch{throw new HttpError(400,'Невалиден месец.');}
    const allowed=await sql(e,"SELECT email FROM members WHERE user_id=? AND role='accountant'",recipient).first<{email:string}>();
    if(!allowed)throw new HttpError(400,'Избери активен пристап за сметководство.');
-   const rows=await sql(e,'SELECT payload FROM hours WHERE day>=? AND day<=? ORDER BY day',w.from,w.to).all<{payload:string}>();
-   if(!rows.results.length)throw new HttpError(409,'Прво синхронизирај ги часовите за овој месец.');
-   const snapshot='['+rows.results.map(r=>r.payload).join(',')+']',t=at.toISOString();
+   const source=await readHours(e,w.from,w.to);
+   if(!source.rows.length)throw new HttpError(409,'Прво синхронизирај ги часовите за овој месец.');
+   const snapshot=JSON.stringify(source),t=at.toISOString();
    const id=await digest(recipient+':'+w.month+':'+snapshot);
    await e.DB.batch([
     sql(e,"INSERT OR IGNORE INTO report_deliveries SELECT ?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM members WHERE user_id=? AND role='accountant')",id,recipient,w.month,w.from,w.to,t,snapshot,recipient),
@@ -232,11 +440,12 @@ export async function handleApi(r:Request,e:Env):Promise<Response>{
    if(a.role!=='accountant')throw new HttpError(403,'За сметководство.');
    const r=await sql(e,'SELECT date_from,date_to,rows_json FROM report_deliveries WHERE id=? AND recipient=?',delivery[1],a.id).first<{date_from:string;date_to:string;rows_json:string}>();
    if(!r)throw new HttpError(404,'Извештајот не постои.');
-   return json({from:r.date_from,to:r.date_to,rows:JSON.parse(r.rows_json)});
+   const saved=JSON.parse(r.rows_json);
+   return json({from:r.date_from,to:r.date_to,...(Array.isArray(saved)?{rows:saved,metadata:null}:saved)});
   }
   if(p==='/api/reports/event'&&m==='POST'){
    allow('reports:export');const b=await data(r),from=calendarDay(b.from),to=calendarDay(b.to);
-   if(from>to||!['excel','pdf','confirmed'].includes(String(b.kind)))throw new HttpError(400,'Невалиден извештај.');
+   if(from>to||!['excel','pdf','csv','confirmed'].includes(String(b.kind)))throw new HttpError(400,'Невалиден извештај.');
    if(b.kind==='confirmed'&&a.role!=='accountant')throw new HttpError(403,'Ова е потврда од сметководството.');
    await event(e,b.kind==='confirmed'?'report_confirmed':'report_exported',from+'/'+to,a.email,{kind:b.kind}).run();
    return json({ok:true});

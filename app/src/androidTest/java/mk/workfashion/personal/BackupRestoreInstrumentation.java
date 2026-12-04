@@ -55,9 +55,20 @@ public class BackupRestoreInstrumentation extends SmokeInstrumentation {
                 "(()=>{const next=WFApp.getState();next.records['2026-11-18'].end='12:15';WFApp.commit(next,'Manual correction after restore');if(!load())return false;return WFApp.getState().records['2026-11-18'].end==='12:15'&&JSON.parse(Android.loadState()).records['2026-11-18'].end==='12:15';})()"
             )),"Manual correction did not survive native reload");
 
+            File attachment=Documents.file(a, Documents.unique("txt"));
+            byte[] attachmentBytes="Synthetic delivery-note attachment".getBytes(StandardCharsets.UTF_8);
+            java.nio.file.Files.write(attachment.toPath(),attachmentBytes);
+            String attachmentJson=Documents.metadata(attachment,"Испратница.txt").toString();
+            check("true".equals(js(a,
+                "(()=>{const W=Warehouse;const next=WFApp.getState();"+
+                "const warehouse=W.putWarehouse(W.fresh(),{name:'Тест магацин'});"+
+                "const visit=W.putVisit(warehouse.log,{date:'2026-11-18',time:'09:15',warehouseId:warehouse.warehouse.id,warehouseName:'Тест магацин',action:'pickup'});"+
+                "visit.log.visits[0].documents.push("+attachmentJson+");next.warehouseLog=visit.log;WFApp.commit(next,'Synthetic document');return !!JSON.parse(Android.loadState()).warehouseLog;})()"
+            )),"The attachment was not registered before export");
             String saved=new String(java.nio.file.Files.readAllBytes(new File(getTargetContext().getFilesDir(),"workfashion-state.json").toPath()),StandardCharsets.UTF_8);
             ByteArrayOutputStream zip=new ByteArrayOutputStream();
             Documents.exportArchive(a,zip,saved,RouteTrackingService.stateJson(a));
+            check(attachment.delete(),"Could not simulate a clean installation without existing attachment bytes");
             seedLegacy();
             check("true".equals(js(a,"load()&&JSON.parse(Android.loadState()).workdaySettings.mode==='geofence'")),"ZIP legacy fixture failed to reload");
             File stage=new File(a.getCacheDir(),"wfag-restore-stage");
@@ -65,6 +76,7 @@ public class BackupRestoreInstrumentation extends SmokeInstrumentation {
             check("true".equals(js(a,
                 "window.confirm=()=>true;handleImport("+JSONObject.quote(staged)+");(()=>{const disk=JSON.parse(Android.loadState());return disk.settings.name==='RESTORED_JSON'&&disk.records['2026-11-18'].end==='12:15'&&WFApp.getState().settings.name==='RESTORED_JSON'&&!Android.hasStagedArchive();})()"
             )),"Full ZIP backup restore failed");
+            check(java.util.Arrays.equals(attachmentBytes,java.nio.file.Files.readAllBytes(attachment.toPath())),"Restored document bytes differ from the original");
             beforeRestorePreserved();
 
             check("true".equals(js(a,

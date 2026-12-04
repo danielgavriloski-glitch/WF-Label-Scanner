@@ -33,7 +33,43 @@ function pickup(log,shipmentId,count){
  s.pickedPackages+=count;s.status=s.pickedPackages===s.packages?'picked_up':'partial';s.updatedAt=new Date().toISOString();
  validate(next);return next;
 }
-function due(log,today){return validate(log).shipments.filter(s=>['pending','partial'].includes(s.status)&&(!s.dueDate||s.dueDate<=today)).sort((a,b)=>(a.dueDate||'').localeCompare(b.dueDate||''));}
-if(typeof module!=='object'&&typeof Core!=='undefined'&&!Core.__cargoV1){const previous=Core.validate;Core.validate=raw=>{previous(raw);if(raw.cargoLog!==undefined)validate(raw.cargoLog);return raw;};Core.__cargoV1=true;}
-return {fresh,validate,put,pickup,due,statuses};
+function due(log,today){return validate(log).shipments.filter(s=>!s.sharedDeletedAt&&['pending','partial'].includes(s.status)&&(!s.dueDate||s.dueDate<=today)).sort((a,b)=>(a.dueDate||'').localeCompare(b.dueDate||''));}
+// 3.6.1 kept pickup history in pickupLog; the new UI reads cargoLog.
+function restoreLegacyPickups(state){
+ if(state.pickupLog===undefined)return state;
+ const legacy=state.pickupLog;
+ if(!legacy||legacy.version!==1||!Array.isArray(legacy.items)||legacy.items.length>20000)throw Error('Невалидна стара евиденција за подигање.');
+ const log=state.cargoLog||fresh(), byId=new Map(validate(log).shipments.map(x=>[x.id,x]));
+ const imported=new Set(log.shipments.map(x=>x.legacyPickupId).filter(Boolean));
+ const seen=new Set();
+ for(const x of legacy.items){
+  if(!x||typeof x.id!=='string'||!/^[-a-zA-Z0-9_]{1,100}$/.test(x.id)||seen.has(x.id)||
+    !['pending','picked_up'].includes(x.status)||!safe(x.from,200)||!x.from.trim()||!safe(x.goods,2000)||!x.goods.trim()||
+    !safe(x.address,500)||!safe(x.note,4000)||!Number.isFinite(Date.parse(x.createdAt))||!Number.isFinite(Date.parse(x.updatedAt))||
+    (x.status==='picked_up'&&(!safe(x.visitId,100)||!x.visitId||!Number.isFinite(Date.parse(x.pickedAt)))))throw Error('Невалиден стар запис за подигање.');
+  seen.add(x.id);
+  if(imported.has(x.id))continue;
+  if(x.legacyCargoId&&byId.has(x.legacyCargoId)){
+   const existing=byId.get(x.legacyCargoId);
+   if(x.visitId)existing.visitIds=Array.from(new Set([...(existing.visitIds||[]),x.visitId]));
+   continue;
+  }
+  // Keep identifiers stable, distinguishing case and hyphens. Retain the full original ID.
+  const encoded=Array.from(x.id,c=>c.charCodeAt(0).toString(16)).join('');
+  let hash=0xcbf29ce484222325n;
+  for(const c of x.id)hash=BigInt.asUintN(64,(hash^BigInt(c.charCodeAt(0)))*0x100000001b3n);
+  const mappedId='cargo_old_'+(encoded.length<=90?encoded:encoded.slice(0,65)+'_'+hash.toString(16));
+  if(byId.has(mappedId))throw Error('Дупликат во старата евиденција за подигање.');
+  const packages=x.packages??0,pickedPackages=x.pickedPackages??(x.status==='picked_up'?packages:0);
+  const shipment={id:mappedId,legacyPickupId:x.id,createdAt:x.createdAt,updatedAt:x.updatedAt,
+   status:x.status==='pending'&&pickedPackages>0?'partial':x.status,pickedAt:x.pickedAt,company:x.from,
+   goods:x.goods,location:x.address,notes:x.note,dueDate:x.dueDate??'',weightKg:x.weightKg??null,
+   packages,pickedPackages,warehouseId:'',documents:(x.legacyDocumentIds||[]).slice(),visitIds:x.visitId?[x.visitId]:[]};
+  log.shipments.push(shipment);byId.set(mappedId,shipment);
+ }
+ state.cargoLog=validate(log);
+ return state;
+}
+if(typeof module!=='object'&&typeof Core!=='undefined'&&!Core.__cargoV1){const previous=Core.validate;Core.validate=raw=>{previous(raw);restoreLegacyPickups(raw);if(raw.cargoLog!==undefined)validate(raw.cargoLog);return raw;};Core.__cargoV1=true;}
+return {fresh,validate,put,pickup,due,statuses,restoreLegacyPickups};
 });

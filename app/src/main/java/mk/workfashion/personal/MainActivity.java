@@ -211,65 +211,149 @@ public class MainActivity extends Activity {
         @JavascriptInterface public void disconnectSharedDevice(){
             getSharedPreferences("wfag_shared_device", MODE_PRIVATE).edit().clear().apply();
         }
+        private static final String WFAG_PORTAL = "https://wfag-access-pilot.daniel-gavriloski.workers.dev";
+        private String hex(byte[] bytes){
+            StringBuilder value=new StringBuilder(bytes.length*2);
+            for(byte b:bytes)value.append(Character.forDigit((b>>4)&15,16)).append(Character.forDigit(b&15,16));
+            return value.toString();
+        }
+        @JavascriptInterface public boolean hasPendingWfagActivation(){
+            android.content.SharedPreferences prefs=getSharedPreferences("wfag_shared_device",MODE_PRIVATE);
+            return !hasSharedDevice()&&prefs.getLong("activation_until",0)>System.currentTimeMillis();
+        }
+        @JavascriptInterface public boolean startWfagActivation(){
+            if(hasSharedDevice())return false;
+            try {
+                android.content.SharedPreferences prefs=getSharedPreferences("wfag_shared_device",MODE_PRIVATE);
+                String token=prefs.getString("activation_pending","");
+                if(!hasPendingWfagActivation()||!token.matches("[a-f0-9]{64}")){
+                    byte[] random=new byte[32];new SecureRandom().nextBytes(random);token=hex(random);
+                    if(!prefs.edit().putString("activation_pending",token).putLong("activation_until",System.currentTimeMillis()+600000).commit())return false;
+                }
+                String proof=hex(MessageDigest.getInstance("SHA-256").digest(token.getBytes(java.nio.charset.StandardCharsets.US_ASCII)));
+                Uri url=Uri.parse(WFAG_PORTAL+"/aktiviraj#proof="+proof);
+                runOnUiThread(()->{try{startActivity(new Intent(Intent.ACTION_VIEW,url));}catch(Exception e){error("Не можам да го отворам прелистувачот.");}});
+                return true;
+            }catch(Exception e){return false;}
+        }
         @JavascriptInterface public void sharedDeviceRequest(String id,String path,String payload,String origin,String newToken){
             if(id==null||!id.matches("[a-z0-9]{1,40}")) return;
             new Thread(()->{
                 JSONObject result=new JSONObject();
                 java.net.HttpURLConnection conn=null;
                 try {
-                    if(!"/api/device/status".equals(path)&&!"/api/pickups/import".equals(path)&&!"/api/hours/sync".equals(path))
+                    boolean cargoPath=path!=null&&path.matches("/api/device/pickups(?:\\?after=[a-z0-9_-]{1,100})?");
+                    if(!"/api/device/status".equals(path)&&!"/api/pickups/import".equals(path)&&!"/api/hours/sync".equals(path)
+                        &&!"/api/device/invites".equals(path)&&!"/api/device/password".equals(path)&&!cargoPath)
                         throw new Exception("Недозволено барање.");
-                    boolean pairing=newToken!=null&&!newToken.isEmpty();
+                    boolean activation="@pending".equals(newToken),pairing=newToken!=null&&!newToken.isEmpty();
                     if(pairing&&!"/api/device/status".equals(path))throw new Exception("Неважечко поврзување.");
                     android.content.SharedPreferences prefs=getSharedPreferences("wfag_shared_device",MODE_PRIVATE);
-                    String token=pairing?newToken:prefs.getString("token","");
-                    String base=pairing?origin:prefs.getString("origin","");
+                    if(activation&&!hasPendingWfagActivation())throw new Exception("Почни ново поврзување.");
+                    String token=activation?prefs.getString("activation_pending",""):pairing?newToken:prefs.getString("token","");
+                    String base=activation?WFAG_PORTAL:pairing?origin:prefs.getString("origin","");
                     java.net.URI uri=new java.net.URI(base);
-                    boolean google="script.google.com".equals(uri.getHost())&&uri.getPath()!=null&&uri.getPath().matches("/macros/s/[a-zA-Z0-9_-]{20,200}/exec");
-                    if(!"https".equals(uri.getScheme())||uri.getHost()==null||uri.getUserInfo()!=null||uri.getQuery()!=null||uri.getFragment()!=null||uri.getPort()!=-1||
-                        (!google&&uri.getPath()!=null&&!uri.getPath().isEmpty()&&!"/".equals(uri.getPath()))||!token.matches("[a-f0-9]{64}"))
+                    if(!"https".equals(uri.getScheme())||uri.getHost()==null||uri.getUserInfo()!=null||uri.getQuery()!=null||uri.getFragment()!=null||uri.getPort()!=-1
+                        ||(uri.getPath()!=null&&!uri.getPath().isEmpty()&&!"/".equals(uri.getPath()))||"script.google.com".equals(uri.getHost())||!token.matches("[a-f0-9]{64}"))
                         throw new Exception("Провери ги адресата и кодот за поврзување.");
-                    conn=wfagOpenSharedConnection((google?uri:uri.resolve(path)).toURL());
-                    if(!google)conn.setRequestProperty("Authorization","Bearer "+token);
-                    if(google||!"/api/device/status".equals(path)){
-                        String request=google?new JSONObject().put("path",path.substring(4)).put("method","/api/device/status".equals(path)?"GET":"POST")
-                            .put("body",new JSONObject(payload)).put("token",token).toString():payload;
-                        byte[] bytes=request.getBytes(java.nio.charset.StandardCharsets.UTF_8);
-                        if(bytes.length>150000)throw new Exception("Премногу податоци во едно барање.");
+                    JSONObject requestBody=new JSONObject(payload);
+                    boolean get="/api/device/status".equals(path)||(cargoPath&&requestBody.length()==0);
+                    conn=wfagOpenSharedConnection(uri.resolve(path).toURL());
+                    conn.setRequestProperty("Authorization","Bearer "+token);
+                    if(!get){
+                        byte[] bytes=payload.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                        if(bytes.length>140000)throw new Exception("Премногу податоци во едно барање.");
                         conn.setRequestMethod("POST");conn.setRequestProperty("Content-Type","application/json");conn.setDoOutput(true);
                         conn.setFixedLengthStreamingMode(bytes.length);
                         try(java.io.OutputStream out=conn.getOutputStream()){out.write(bytes);}
                     }
-                    int code=conn.getResponseCode();
-                    if(google&&(code==302||code==303)){
-                        String redirects=conn.getHeaderField("Location");
-                        if(redirects==null)throw new Exception("Google Drive не одговори.");
-                        java.net.URI responseUrl=new java.net.URI(redirects);
-                        if(!"https".equals(responseUrl.getScheme())||!"script.googleusercontent.com".equals(responseUrl.getHost())
-                           ||responseUrl.getUserInfo()!=null||responseUrl.getPort()!=-1)
-                            throw new Exception("Провери дали WFAG е објавен во Google Apps Script.");
-                        conn.disconnect();
-                        conn=wfagOpenSharedConnection(responseUrl.toURL()); // Never forward the device token or POST body on redirects.
-                        code=conn.getResponseCode();
-                    }
-                    result.put("status",code);
+                    int code=conn.getResponseCode();result.put("status",code);
                     String type=conn.getContentType();
-                    if(code<200||code>=300||type==null||!type.startsWith("application/json"))
-                        throw new Exception(code==403?"Телефонот нема пристап. Направи нов код.":"Споделениот WFAG не одговори.");
-                    if(google){
-                        byte[] buffer=new byte[2048];int n;java.io.ByteArrayOutputStream reply=new java.io.ByteArrayOutputStream();
-                        try(java.io.InputStream in=conn.getInputStream()){while((n=in.read(buffer))!=-1){
-                            if(reply.size()+n>16000)throw new Exception("Невалиден одговор од Google Drive.");reply.write(buffer,0,n);}}
-                        JSONObject response=new JSONObject(reply.toString("UTF-8"));
-                        if(!response.optBoolean("ok"))throw new Exception(response.optString("error","Синхронизацијата не успеа."));
+                    if(type==null||!type.toLowerCase(java.util.Locale.ROOT).startsWith("application/json"))
+                        throw new Exception("Споделениот WFAG не одговори. Провери го интернетот.");
+                    java.io.ByteArrayOutputStream reply=new java.io.ByteArrayOutputStream();byte[] buffer=new byte[4096];int n;
+                    java.io.InputStream stream=code>=200&&code<300?conn.getInputStream():conn.getErrorStream();
+                    if(stream==null)throw new Exception("Нема одговор од споделениот WFAG.");
+                    try(java.io.InputStream in=stream){while((n=in.read(buffer))!=-1){
+                        if(reply.size()+n>4194304)throw new Exception("Одговорот од WFAG е преголем.");reply.write(buffer,0,n);}}
+                    JSONObject response=new JSONObject(reply.toString("UTF-8"));
+                    if(code<200||code>=300)throw new Exception(response.optString("error","Споделениот WFAG не одговори."));
+                    if(!pairing&&!token.equals(prefs.getString("token","")))throw new Exception("Телефонот повеќе не е поврзан.");
+                    if("/api/device/invites".equals(path)){
+                        java.net.URI link=new java.net.URI(response.getString("link"));
+                        if(!"https".equals(link.getScheme())||!java.util.Objects.equals(uri.getAuthority(),link.getAuthority())||link.getRawUserInfo()!=null
+                            ||!"/".equals(link.getPath())||link.getQuery()!=null||link.getRawFragment()==null||!link.getRawFragment().matches("invite=[a-f0-9]{64}"))
+                            throw new Exception("Невалиден линк за покана.");
+                        result.put("link",link.toASCIIString());
                     }
-                    if(pairing)prefs.edit().putString("origin",base).putString("token",token).apply();
+                    if("/api/device/password".equals(path)){
+                        String role=requestBody.getString("role"),key=response.getString("password");
+                        if(!role.equals(response.getString("role"))||!key.matches("[a-f0-9]{64}"))throw new Exception("Невалиден код.");
+                        prefs.edit().putString("password_"+role,key).apply();result.put("role",role);
+                    }
+                    if(cargoPath){
+                        if(response.has("items"))result.put("items",response.getJSONArray("items"));
+                        if(response.has("nextCursor"))result.put("nextCursor",response.get("nextCursor"));
+                        if(response.has("updated_at"))result.put("updated_at",response.getString("updated_at"));
+                        if(response.has("status"))result.put("pickupStatus",response.getString("status"));
+                    }
+                    for(String field:new String[]{"committed","stale","revision","processed","conflicts","hoursSnapshotVersion","sharedPickupsVersion"})if(response.has(field))result.put(field,response.get(field));
+                    if(activation&&!token.equals(prefs.getString("activation_pending","")))throw new Exception("Поврзувањето веќе е сменето.");
+                    if(pairing)prefs.edit().remove("activation_pending").remove("activation_until").remove("password_colleague").remove("password_accountant").putString("origin",base).putString("token",token).apply();
                     result.put("ok",true);
-                } catch(Exception err) {try{result.put("error",err.getMessage()==null?"Не се синхронизира.":err.getMessage());}catch(Exception ignored){}}
-                finally {if(conn!=null)conn.disconnect();}
+                }catch(Exception err){try{result.put("error",err.getMessage()==null?"Не се синхронизира.":err.getMessage());}catch(Exception ignored){}}
+                finally{if(conn!=null)conn.disconnect();}
                 String encoded=JSONObject.quote(result.toString());
                 runOnUiThread(()->webView.evaluateJavascript("window.WFShared&&window.WFShared.reply("+JSONObject.quote(id)+","+encoded+")",null));
             },"WFAG-shared-device").start();
+        }
+        @JavascriptInterface public String savedWfagPassword(String role){
+            if(!hasSharedDevice()||!("colleague".equals(role)||"accountant".equals(role)))return "";
+            return getSharedPreferences("wfag_shared_device",MODE_PRIVATE).getString("password_"+role,"");
+        }
+        @JavascriptInterface public String wfagLoginLink(){
+            if(!hasSharedDevice())return "";
+            return getSharedPreferences("wfag_shared_device",MODE_PRIVATE).getString("origin","")+"/";
+        }
+        @JavascriptInterface public boolean copyWfagPassword(String role){
+            String value=savedWfagPassword(role);return value.matches("[a-f0-9]{64}")&&copyWfagValue("WFAG лозинка",value);
+        }
+        @JavascriptInterface public boolean copyWfagLogin(){
+            String link=wfagLoginLink();return !link.isEmpty()&&copyWfagValue("WFAG линк за најава",link);
+        }
+        @JavascriptInterface public boolean copyWfagRoleLink(String role){
+            String access="accountant".equals(role)?"smetkovodstvo":"colleague".equals(role)?"roba":null;
+            return access!=null&&copyWfagValue("WFAG линк за веб-пристап","https://wfag-access-pilot.daniel-gavriloski.workers.dev/?pristap="+access);
+        }
+        private boolean validWfagInvite(String link){
+            try{
+                java.net.URI u=new java.net.URI(link);
+                String origin=getSharedPreferences("wfag_shared_device",MODE_PRIVATE).getString("origin","");
+                return "https".equals(u.getScheme()) && u.getHost()!=null &&
+                    java.util.Objects.equals(new java.net.URI(origin).getAuthority(),u.getAuthority()) &&
+                    u.getRawUserInfo()==null && u.getQuery()==null && "/".equals(u.getPath()) &&
+                    u.getRawFragment()!=null && u.getRawFragment().matches("invite=[a-f0-9]{64}");
+            }catch(Exception e){return false;}
+        }
+        @JavascriptInterface public boolean copyWfagInvite(String link){
+            return validWfagInvite(link)&&copyWfagValue("WFAG покана",link);
+        }
+        private boolean copyWfagValue(String label,String value){
+            try{
+                android.content.ClipData clip=android.content.ClipData.newPlainText(label,value);
+                if(android.os.Build.VERSION.SDK_INT>=33){android.os.PersistableBundle flags=new android.os.PersistableBundle();flags.putBoolean("android.content.extra.IS_SENSITIVE",true);clip.getDescription().setExtras(flags);}
+                android.content.ClipboardManager clipboard=(android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
+                if(clipboard==null)return false;
+                clipboard.setPrimaryClip(clip);
+                return true;
+            }catch(Exception e){return false;}
+        }
+        @JavascriptInterface public boolean shareWfagInvite(String link){
+            if(!validWfagInvite(link))return false;
+            Intent intent=new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT,link);
+            runOnUiThread(()->{try{startActivity(Intent.createChooser(intent,"Сподели WFAG покана"));}
+                catch(Exception e){error("Не можам да го отворам споделувањето.");}});
+            return true;
         }
         @JavascriptInterface public boolean openSharedPortal(String address){
             try {
@@ -277,7 +361,7 @@ public class MainActivity extends Activity {
                 if(!"https".equals(target.getScheme())||target.getHost()==null||target.getUserInfo()!=null||target.getQuery()!=null||target.getFragment()!=null)
                     return false;
                 String path=target.getPath();
-                if(path!=null&&!path.isEmpty()&&!"/".equals(path)&&!("script.google.com".equals(target.getHost())&&path.matches("/macros/s/[a-zA-Z0-9_-]{20,200}/exec"))) return false;
+                if(path!=null&&!path.isEmpty()&&!"/".equals(path)) return false;
                 runOnUiThread(()->{try {startActivity(new Intent(Intent.ACTION_VIEW,target));}
                     catch(Exception e){error("Не можам да го отворам прелистувачот.");}});
                 return true;
@@ -434,7 +518,8 @@ public class MainActivity extends Activity {
         if(ready&&webView!=null)webView.evaluateJavascript(
             "if(window.WFRoute&&window.WFRoute.invalidateCache)window.WFRoute.invalidateCache();"+
             "if(window.WFApp&&window.WFApp.syncNativeState)window.WFApp.syncNativeState();"+
-            "if(window.WFAGWorkdayAutoStart)window.WFAGWorkdayAutoStart();",null);
+            "if(window.WFAGWorkdayAutoStart)window.WFAGWorkdayAutoStart();"+
+            "if(window.WFShared)window.WFShared.checkActivation();",null);
     }
     @Override protected void onDestroy(){if(webView!=null){webView.removeJavascriptInterface("Android");webView.destroy();}super.onDestroy();}
 

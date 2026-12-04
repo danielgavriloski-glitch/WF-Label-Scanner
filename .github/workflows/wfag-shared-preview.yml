@@ -1,4 +1,4 @@
-name: WFAG shared candidate checks
+name: WFAG standalone 3.7.8 and Cloudflare checks
 on:
   push:
     branches:
@@ -9,26 +9,51 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-      - name: Core attendance regression
+      - name: Check Android calculations and sharing contracts
         run: |
-          node tests/core.test.js
-          node tests/wfag-simple-hours.test.js
-          node tests/wfag-shared-packet.test.js
+          node scripts/ci/test-current-android.mjs
+          for source in app/src/main/assets/*.js; do node --check "$source"; done
       - name: Install report font
         run: sudo apt-get update -qq && sudo apt-get install -y fonts-dejavu-core
-      - name: Build and test the shared portal
+      - name: Build and test the Cloudflare portal
         working-directory: wfag-shared
         run: |
           npm ci
           npm test
-          npm run test:google
-          npm run build:google
+          node tests/accounting-report.test.mjs
+          npm run build
+      - name: Verify both web apps and report downloads
+        working-directory: wfag-shared
+        run: |
+          npx playwright install --with-deps chromium
+          node tests/browser-smoke.cjs
+      - name: Package source and compiled Cloudflare portal
+        run: |
+          mkdir -p source-delivery portal-delivery
+          git archive --format=zip --output=source-delivery/WFAG_3_7_8_SOURCE.zip HEAD
+          cp -R wfag-shared/dist portal-delivery/dist
+          cp -R wfag-shared/migrations portal-delivery/migrations
+          cp wfag-shared/wrangler.example.json portal-delivery/
+          printf '%s\n' 'Compiled and tested Cloudflare portal only. This workflow does not deploy it.' 'Reuse the existing Cloudflare account, Worker, D1 bindings and secrets.' 'No real records, signing material or production credentials are included.' > portal-delivery/DEPLOYMENT_STATUS.txt
+          git rev-parse HEAD > portal-delivery/SOURCE_COMMIT.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WFAG-3-7-8-SOURCE
+          path: source-delivery/
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WFAG-3-7-8-CLOUDFLARE-COMPILED-NOT-DEPLOYED
+          path: portal-delivery/
+          if-no-files-found: error
+          retention-days: 30
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -36,105 +61,93 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
-      - name: Install current Android SDK packages
-        run: |
-          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager -print -quit)"
-          test -n "$SDKMANAGER"
-          "$SDKMANAGER" --install "platforms;android-35" "build-tools;35.0.0"
-      - name: Restore existing WFAG release signing key
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
+      - name: Install Android SDK 35
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+      - name: Restore only the original standalone signer
+        id: signing
         env:
+          WFAG_STANDALONE_SIGNING_BUNDLE: ${{ secrets.WFAG_STANDALONE_SIGNING_BUNDLE }}
           WFAG_SIGNING_BUNDLE: ${{ secrets.WFAG_SIGNING_BUNDLE }}
+        run: python3 scripts/ci/prepare-standalone-signing.py
+      - name: Compile standalone APK, lint and native backup test
+        run: gradle :app:assembleStandalone :app:lintStandalone :app:assembleDebug :app:assembleDebugAndroidTest -PwfagTestRunner=mk.workfashion.personal.BackupRestoreInstrumentation --no-daemon
+      - name: Verify unsigned compilation identity
+        if: steps.signing.outputs.ready != 'true'
         run: |
-          if [ -z "$WFAG_SIGNING_BUNDLE" ]; then
-            echo "WFAG_SIGNING_READY=false" >> "$GITHUB_ENV"
-            echo "::warning::Existing WFAG signing key is not configured. Compilation can run, but no installable update will be published."
-            exit 0
-          fi
-          umask 077
-          mkdir -p signing
-          printf '%s' "$WFAG_SIGNING_BUNDLE" | base64 -d > "$RUNNER_TEMP/wfag-signing.zip"
-          unzip -q -o "$RUNNER_TEMP/wfag-signing.zip" signing/wfag-release.jks signing/signing.properties
-          rm -f "$RUNNER_TEMP/wfag-signing.zip"
-          test -f signing/wfag-release.jks
-          test -f signing/signing.properties
-          echo "WFAG_SIGNING_READY=true" >> "$GITHUB_ENV"
-      - name: Compile and lint normal release
-        run: gradle :app:assembleRelease :app:assembleDebug :app:assembleDebugAndroidTest :app:lintRelease -PwfagTestRunner=mk.workfashion.personal.BackupRestoreInstrumentation --no-daemon
+          mkdir -p unsigned-delivery/toolchain
+          python3 scripts/ci/verify-standalone-apk.py app/build/outputs/apk/standalone/app-standalone-unsigned.apk --unsigned > unsigned-delivery/PACKAGE_VERIFICATION.json
+          cp app/build/outputs/apk/standalone/app-standalone-unsigned.apk unsigned-delivery/WFAG_3_7_8_UNSIGNED_NOT_INSTALLABLE.apk
+          cp "$ANDROID_HOME/build-tools/35.0.0/lib/apksigner.jar" unsigned-delivery/toolchain/
+          cp "$ANDROID_HOME/build-tools/35.0.0/zipalign" unsigned-delivery/toolchain/
+          cp "$ANDROID_HOME/build-tools/35.0.0/aapt" unsigned-delivery/toolchain/
+          cp "$ANDROID_HOME/build-tools/35.0.0/lib64/libc++.so" unsigned-delivery/toolchain/
+          printf '%s\n' 'UNSIGNED COMPILATION ONLY: this APK is not installable and is not an update.' 'The original 3.7.7 standalone signing key is unavailable or the legacy key does not match.' 'Use the preserved original signer through WFAG_STANDALONE_SIGNING_BUNDLE, then rerun this workflow.' 'Expected certificate SHA-256: 136ddc0d3bca48b92588c1badba2da0b301667085341c736e6a082e46b4103ca' 'Do not generate a replacement key and do not uninstall the current application.' > unsigned-delivery/UNSIGNED_ONLY.txt
+      - name: Build the signed install-over verification harness
+        if: steps.signing.outputs.ready == 'true'
+        run: gradle :app:assembleStandaloneAndroidTest -PwfagTestBuildType=standalone -PwfagTestRunner=mk.workfashion.personal.UpgradeRetentionInstrumentation --no-daemon
+      - name: Decode the pinned public 3.7.7 test fixture
+        if: steps.signing.outputs.ready == 'true'
+        run: base64 --decode tests/fixtures/WFAG_3.7.7.apk.b64 > tests/fixtures/WFAG_3.7.7.apk
+      - name: Pin the old APK, new APK and test signer before installation
+        if: steps.signing.outputs.ready == 'true'
+        run: |
+          mkdir -p signed-delivery verification
+          python3 scripts/ci/verify-standalone-apk.py tests/fixtures/WFAG_3.7.7.apk --version-code 37 --version-name 3.7.7-standalone --sha256 b02d6208612406b965547bf2ca8b002d49e6dfe0647f1c111aa1d7bfdbee2844 > verification/BASELINE_IDENTITY.json
+          python3 scripts/ci/verify-standalone-apk.py app/build/outputs/apk/standalone/app-standalone.apk > signed-delivery/APK_IDENTITY.json
+          python3 scripts/ci/verify-standalone-apk.py app/build/outputs/apk/androidTest/standalone/app-standalone-androidTest.apk --instrumentation > verification/TEST_IDENTITY.json
       - name: Enable Android emulator acceleration
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm-wfag.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: Verify native backup restore
+      - name: Verify native backup and actual signed upgrade when available
         uses: reactivecircus/android-emulator-runner@v2
+        env:
+          WFAG_SIGNING_READY: ${{ steps.signing.outputs.ready }}
         with:
           api-level: 35
           arch: x86_64
-          target: google_apis
+          target: default
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -no-snapshot-save
-          script: |
-            adb install -r app/build/outputs/apk/debug/app-debug.apk
-            adb install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
-            adb shell pm grant mk.workfashion.personal android.permission.POST_NOTIFICATIONS
-            adb logcat -c
-            adb shell am instrument -w mk.workfashion.personal.test/mk.workfashion.personal.BackupRestoreInstrumentation > backup-validation.txt
-            adb logcat -d > backup-runtime.txt
-            cat backup-validation.txt
-            grep WFAG_BACKUP_RESTORE_OK backup-validation.txt
-      - name: Upload backup verification
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: WFAG-3-7-0-native-backup-validation
-          path: |
-            backup-validation.txt
-            backup-runtime.txt
-          retention-days: 7
-      - name: Prepare verified signed update
-        if: env.WFAG_SIGNING_READY == 'true'
+          script: bash scripts/ci/verify-native-upgrade.sh
+      - name: Prepare only the signed APK that passed install-over
+        if: steps.signing.outputs.ready == 'true'
         run: |
-          mkdir -p delivery
-          APK="app/build/outputs/apk/release/app-release.apk"
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$APK"
-          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$APK" | grep "package: name='mk.workfashion.personal' versionCode='30'"
-          cp "$APK" delivery/WFAG_3_7_0_SHARED_CANDIDATE.apk
-          sha256sum delivery/WFAG_3_7_0_SHARED_CANDIDATE.apk > delivery/SHA256SUMS.txt
+          grep -q WFAG_UPGRADE_RETAINED verification/upgrade-validation.txt
+          grep -q WFAG_BACKUP_RESTORE_OK verification/backup-validation.txt
+          cp app/build/outputs/apk/standalone/app-standalone.apk signed-delivery/WFAG_3_7_8.apk
+          cp verification/upgrade-validation.txt signed-delivery/
+          cp verification/BASELINE_IDENTITY.json signed-delivery/
+          sha256sum signed-delivery/WFAG_3_7_8.apk > signed-delivery/SHA256SUMS.txt
+          printf '%s\n' 'Signed with the original 3.7.7 standalone certificate.' 'Android API 35 emulator: installed over the exact 3.7.7 APK without uninstall or data clear.' 'Synthetic state, backup, attachment and shared access preferences survived the update.' 'Native JSON/ZIP backup restore passed separately. No production records were used.' 'The Cloudflare portal was compiled but was not deployed by this workflow.' > signed-delivery/VERIFICATION.txt
       - uses: actions/upload-artifact@v4
-        if: env.WFAG_SIGNING_READY == 'true'
+        if: steps.signing.outputs.ready == 'true'
         with:
-          name: WFAG-3-7-0-UPDATE
-          path: delivery/
+          name: WFAG-3-7-8-SIGNED-UPDATE-VERIFIED
+          path: signed-delivery/
           if-no-files-found: error
-          retention-days: 7
-      - name: Prepare unsigned release for local signing
-        if: env.WFAG_SIGNING_READY != 'true'
-        run: |
-          mkdir -p unsigned-delivery/toolchain
-          cp app/build/outputs/apk/release/app-release-unsigned.apk unsigned-delivery/
-          cp "$ANDROID_HOME/build-tools/35.0.0/lib/apksigner.jar" unsigned-delivery/toolchain/
-          cp "$ANDROID_HOME/build-tools/35.0.0/zipalign" unsigned-delivery/toolchain/
-          cp "$ANDROID_HOME/build-tools/35.0.0/aapt" unsigned-delivery/toolchain/
-          cp "$ANDROID_HOME/build-tools/35.0.0/lib64/libc++.so" unsigned-delivery/toolchain/
-          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging unsigned-delivery/app-release-unsigned.apk | grep "package: name='mk.workfashion.personal' versionCode='30'"
-          echo "::warning::Release compiled. Sign locally with the preserved WFAG key before distributing an installable update."
-      - name: Upload unsigned compilation for local signing
-        if: env.WFAG_SIGNING_READY != 'true'
-        uses: actions/upload-artifact@v4
+          retention-days: 30
+      - uses: actions/upload-artifact@v4
+        if: steps.signing.outputs.ready != 'true'
         with:
-          name: WFAG-3-7-0-UNSIGNED-COMPILATION-ONLY
+          name: WFAG-3-7-8-UNSIGNED-COMPILATION-ONLY
           path: unsigned-delivery/
           if-no-files-found: error
-          retention-days: 7
-      - name: Upload lint results
+          retention-days: 30
+      - name: Upload native and lint evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: WFAG-3-7-0-lint
+          name: WFAG-3-7-8-VALIDATION
           path: |
-            app/build/reports/lint-results-release.html
-            app/build/intermediates/lint_intermediate_text_report/release/lintReportRelease/lint-results-release.txt
-          retention-days: 7
+            verification/
+            app/build/reports/lint-results-standalone.html
+            app/build/intermediates/lint_intermediate_text_report/standalone/lintReportStandalone/lint-results-standalone.txt
+          retention-days: 30
       - name: Remove temporary signing material
         if: always()
-        run: rm -rf signing "$RUNNER_TEMP/wfag-signing.zip"
+        run: rm -rf signing

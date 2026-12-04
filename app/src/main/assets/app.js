@@ -15,7 +15,7 @@ function commitWithAdmin(next,label,password){
  next.audit.push({at:new Date().toISOString(),text:label});
  if(next.audit.length>10000)next.audit=next.audit.slice(-10000);
  if(!Android.saveStateWithAdmin(JSON.stringify(next),password))throw Error(nativeSaveError('Поставките не се зачуваа. Провери ја лозинката.'));
- state=next;render();
+ state=next;render();window.WFShared?.queue();
 }
 function toast(text){clearTimeout(toastTimer);$('toast').textContent=text;$('toast').classList.add('show');toastTimer=setTimeout(()=>$('toast').classList.remove('show'),3500);}
 function badge(r){return `<span class="badge ${r.future?'plan':r.auto?'':'manual'}">${r.future?'ПЛАН':r.auto?'АВТО':'ИЗМЕНЕТО'}</span>`;}

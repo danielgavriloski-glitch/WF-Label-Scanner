@@ -36,7 +36,7 @@ public class CargoReminderReceiver extends BroadcastReceiver {
    JSONArray list=root.optJSONObject("cargoLog")==null?null:root.getJSONObject("cargoLog").optJSONArray("shipments");if(list==null)return;
    Calendar now=Calendar.getInstance();String today=String.format(java.util.Locale.US,"%04d-%02d-%02d",now.get(Calendar.YEAR),now.get(Calendar.MONTH)+1,now.get(Calendar.DAY_OF_MONTH));
    int count=0;String first="";
-   for(int i=0;i<list.length();i++){JSONObject s=list.optJSONObject(i);if(s==null)continue;String status=s.optString("status");String due=s.optString("dueDate");if(!("pending".equals(status)||"partial".equals(status))||(!due.isEmpty()&&due.compareTo(today)>0))continue;count++;if(first.isEmpty())first=s.optString("company")+" · "+s.optString("location");}
+   for(int i=0;i<list.length();i++){JSONObject s=list.optJSONObject(i);if(s==null||!s.optString("sharedDeletedAt").isEmpty())continue;String status=s.optString("status");String due=s.optString("dueDate");if(!("pending".equals(status)||"partial".equals(status))||(!due.isEmpty()&&due.compareTo(today)>0))continue;count++;if(first.isEmpty())first=s.optString("company")+" · "+s.optString("location");}
    if(count==0)return;
    NotificationManager nm=(NotificationManager)ctx.getSystemService(Context.NOTIFICATION_SERVICE);
    if(Build.VERSION.SDK_INT>=26)nm.createNotificationChannel(new NotificationChannel(CHANNEL,"WFAG неподигната роба",NotificationManager.IMPORTANCE_DEFAULT));
