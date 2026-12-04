@@ -2,6 +2,16 @@
 set -euo pipefail
 mkdir -p verification
 
+# Keep native diagnostics even when instrumentation exits or an assertion fails.
+runtime_log=verification/backup-runtime.txt
+capture_runtime() {
+  local status=$?
+  trap - EXIT
+  adb logcat -d > "$runtime_log" 2>&1 || true
+  exit "$status"
+}
+trap capture_runtime EXIT
+
 # These apps run only in the disposable CI emulator with synthetic records.
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 adb install -r -t app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
@@ -16,6 +26,9 @@ if [ "${WFAG_SIGNING_READY:-false}" != 'true' ]; then
   printf '%s\n' 'NOT RUN: actual signed 3.7.7-to-3.7.8 install-over requires the original standalone signing key.' 'Debug native backup tests passed; they do not prove upgrade signature compatibility.' > verification/upgrade-validation.txt
   exit 0
 fi
+
+runtime_log=verification/upgrade-runtime.txt
+adb logcat -c
 
 # Exact baseline and signatures were pinned before this script. The harness is
 # signed with the same original key, so Android permits it to access the old app.

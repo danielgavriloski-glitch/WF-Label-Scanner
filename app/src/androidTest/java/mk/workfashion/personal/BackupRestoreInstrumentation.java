@@ -59,12 +59,17 @@ public class BackupRestoreInstrumentation extends SmokeInstrumentation {
             byte[] attachmentBytes="Synthetic delivery-note attachment".getBytes(StandardCharsets.UTF_8);
             java.nio.file.Files.write(attachment.toPath(),attachmentBytes);
             String attachmentJson=Documents.metadata(attachment,"Испратница.txt").toString();
-            check("true".equals(js(a,
-                "(()=>{const W=Warehouse;const next=WFApp.getState();"+
+            JSONObject registration=new JSONObject(js(a,
+                "(()=>{try{const W=Warehouse;const next=WFApp.getState();const document="+attachmentJson+";"+
                 "const warehouse=W.putWarehouse(W.fresh(),{name:'Тест магацин'});"+
-                "const visit=W.putVisit(warehouse.log,{date:'2026-11-18',time:'09:15',warehouseId:warehouse.warehouse.id,warehouseName:'Тест магацин',action:'pickup'});"+
-                "visit.log.visits[0].documents.push("+attachmentJson+");next.warehouseLog=visit.log;WFApp.commit(next,'Synthetic document');return !!JSON.parse(Android.loadState()).warehouseLog;})()"
-            )),"The attachment was not registered before export");
+                "const visit=W.putVisit(warehouse.log,{date:'2026-11-18',time:'09:15',warehouseId:warehouse.warehouse.id,warehouseName:'Тест магацин',action:'pickup',note:'Synthetic backup attachment',stopId:'',sessionId:''});"+
+                "visit.visit.documents.push(document);next.warehouseLog=visit.log;WFApp.commit(next,'Synthetic document');"+
+                "const stored=JSON.parse(Android.loadState()).warehouseLog;const storedVisit=stored&&stored.visits.find(v=>v.id===visit.visit.id);"+
+                "const storedDocument=storedVisit&&storedVisit.documents.find(d=>d.id===document.id);"+
+                "const ok=!!storedDocument&&['id','fileId','name','mime','bytes','sha256'].every(k=>storedDocument[k]===document[k]);"+
+                "return {ok,error:ok?'':'Persisted attachment metadata is missing or different'};}catch(e){return {ok:false,error:String(e.stack||e)};}})()"
+            ));
+            check(registration.optBoolean("ok"),"The attachment was not registered before export: "+registration.optString("error"));
             String saved=new String(java.nio.file.Files.readAllBytes(new File(getTargetContext().getFilesDir(),"workfashion-state.json").toPath()),StandardCharsets.UTF_8);
             ByteArrayOutputStream zip=new ByteArrayOutputStream();
             Documents.exportArchive(a,zip,saved,RouteTrackingService.stateJson(a));

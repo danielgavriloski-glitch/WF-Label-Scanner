@@ -37,6 +37,10 @@ Run `node scripts/ci/test-current-android.mjs` from the root. Four historical GP
 
 The GitHub workflow additionally installs Chromium, runs synthetic browser checks for both web apps and downloads, compiles/lints Android, and runs the native backup tests. Consult the actual workflow run for those outcomes; successful local JavaScript tests do not prove a compiled or signed APK.
 
+### Observed CI result on the first implementation commit
+
+GitHub run `47446364824`, commit `b65766aaab0e4d5fb6601196c81af9e429c99129`, passed the Android JavaScript checks, API/report checks, Chromium browser/download checks, and Android standalone/debug compilation and lint. It confirmed that no original standalone signing key is configured. The native backup test then stopped on attachment fixture registration; this result must remain visible until the corrective run passes. No signed update or live Cloudflare deployment resulted from that run.
+
 ## Upgrade identity and signing
 
 Exact existing baseline:

@@ -34,7 +34,7 @@ separate from installable APK artifacts.
 
 ## Actual update and data retention check
 
-`tests/fixtures/WFAG_3.7.7.apk` is the exact original baseline. Its SHA-256 is:
+`tests/fixtures/WFAG_3.7.7.apk.b64` contains the exact original baseline in base64 so it can be transferred through the text-only GitHub connector. CI decodes it to `WFAG_3.7.7.apk` and pins the decoded SHA-256:
 
 `b02d6208612406b965547bf2ca8b002d49e6dfe0647f1c111aa1d7bfdbee2844`
 
