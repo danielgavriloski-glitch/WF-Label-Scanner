@@ -3,6 +3,7 @@ on:
   push:
     branches:
       - feature/wfag-shared-pickups-accounting-20261203
+      - fix/wfag-378-signed-upgrade-check
   workflow_dispatch:
 permissions:
   contents: read
