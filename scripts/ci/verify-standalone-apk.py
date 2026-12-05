@@ -38,7 +38,8 @@ def main():
     if args.sha256 and digest != args.sha256:
         raise ValueError("Reference APK bytes do not match the verified 3.7.7 baseline")
     badging = run(tool / "aapt", "dump", "badging", args.apk)
-    match = re.search(r"package: name='([^']+)' versionCode='([^']+)' versionName='([^']+)'", badging)
+    # Instrumentation APKs can omit versions; the main APK check below stays strict.
+    match = re.search(r"package: name='([^']+)' versionCode='([^']*)' versionName='([^']*)'", badging)
     if not match:
         raise ValueError("Could not read APK package identity")
     package, code, version = match.groups()
@@ -64,7 +65,7 @@ def main():
             raise ValueError("APK is not signed only by the original standalone signer")
         certificate = EXPECTED_CERT
     print(json.dumps({
-        "package": package, "versionCode": int(code), "versionName": version,
+        "package": package, "versionCode": int(code) if code else None, "versionName": version or None,
         "sha256": digest, "certificateSha256": certificate,
         "signed": not args.unsigned, "gpsPermissions": False, "zipAligned": True,
     }, indent=2))
