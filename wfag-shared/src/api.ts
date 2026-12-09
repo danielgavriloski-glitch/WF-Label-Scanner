@@ -319,7 +319,7 @@ export async function handleApi(r:Request,e:Env):Promise<Response>{
    return json({link:u.origin+'/#invite='+token},201);
   }
   if(p==='/api/pickups'&&m==='GET'){
-   allow('pickup:read');return json((await sql(e,'SELECT id,location,description,contact,notes,status,created_by,created_at,updated_at FROM pickups WHERE deleted_at IS NULL ORDER BY updated_at DESC').all()).results);
+   allow('pickup:read');return json((await sql(e,'SELECT p.id,p.location,p.description,p.contact,p.notes,p.status,p.created_by,p.created_at,p.updated_at,(SELECT ev.at FROM events ev WHERE ev.subject=p.id AND ev.kind='pickup_status' AND json_extract(ev.detail,'$.new')='Подигната' ORDER BY ev.seq DESC LIMIT 1) AS picked_at FROM pickups p WHERE p.deleted_at IS NULL ORDER BY p.created_at DESC').all()).results);
   }
   if(p==='/api/device/pickups'&&m==='GET'){
    if(!device)throw new HttpError(403,'Поврзи го сопственичкиот телефон.');
