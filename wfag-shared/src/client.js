@@ -45,7 +45,7 @@ const timing=new Intl.DateTimeFormat('mk-MK',{dateStyle:'medium',timeStyle:'shor
 const fmt=new Intl.DateTimeFormat('en-CA',{year:'numeric',month:'2-digit',day:'2-digit',timeZone:'Europe/Skopje'});
 const dateNow=()=>fmt.format(new Date());
 const pickupAgeDays=(created,now=new Date())=>{const day=value=>new Intl.DateTimeFormat('en-CA',{year:'numeric',month:'2-digit',day:'2-digit',timeZone:'Europe/Skopje'}).format(value);const a=Date.parse(created);if(!Number.isFinite(a))return null;return Math.max(0,Math.round((Date.parse(day(now)+'T00:00:00Z')-Date.parse(day(new Date(a))+'T00:00:00Z'))/86400000));};
-const pickupAgeStyle=created=>{const age=pickupAgeDays(created);return age===null?'':age>=15?'background:#f8c7c7;color:#202020;':age>=8?'background:#ffe0a6;color:#202020;':'background:#c9f2d3;color:#202020;';};
+const pickupAgeStyle=created=>{const age=pickupAgeDays(created);return age===null?'':age>=14?'background:#f8c7c7;color:#202020;':age>=7?'background:#ffe0a6;color:#202020;':'background:#c9f2d3;color:#202020;';};
 const hh=minutesText;
 async function api(path,method='GET',body){
  if(typeof window.WFAG_RPC==='function')return window.WFAG_RPC(path,method,body);
