@@ -58,6 +58,15 @@ const onclick=(id,fn)=>{$(id).onclick=wrap(fn);};
 const onsubmit=(id,fn)=>{$(id).onsubmit=wrap(fn);};
 const field=(label,id,attrs='')=>'<label>'+label+'<input id="'+id+'" '+attrs+'></label>';
 function panel(title,body){main.innerHTML='<h1>'+title+'</h1>'+body;}
+async function enableGoodsNotifications(){
+ if(!('serviceWorker' in navigator)||!('Notification' in window)||!('PushManager' in window)){
+  msg('Овој прелистувач не поддржува push-известувања.');return;
+ }
+ const permission=await Notification.requestPermission();
+ if(permission!=='granted'){msg('Известувањата не се дозволени на телефонот.');return;}
+ await navigator.serviceWorker.register('/push-sw.js',{scope:'/'});
+ msg('Дозволата е зачувана. За известувања кога апликацијата е затворена, сè уште треба серверска регистрација.');
+}
 function setupNav(){
  appIdentity(user.role);
  const items=user.role==='owner'?[['Роба',pickups],['Часови и извештаи',hours],['Месечен извештај',monthly],['Известувања',events],['Споделен пристап',settings]]:user.role==='colleague'?[['Роба',pickups]]:[['Часови и извештаи',hours],['Примени извештаи',received]];
@@ -67,6 +76,7 @@ function setupNav(){
   const signout=document.createElement('button');signout.textContent='Одјави се';signout.className='secondary';signout.onclick=wrap(async()=>{await api('/logout','POST',{});location.reload();});nav.append(signout);
  }
  setupInstall();
+ if(user.role==='colleague'&&!window.WFAG_RPC){const notify=document.createElement('button');notify.className='secondary';notify.textContent='Дозволи известувања';notify.onclick=wrap(enableGoodsNotifications);nav.append(notify);}
 }
 async function pickups(){
  const seq=++viewNumber,list=await api('/pickups');if(seq!==viewNumber)return;
