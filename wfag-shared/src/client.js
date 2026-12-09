@@ -271,7 +271,7 @@ async function start(){
 // Refresh promptly when returning to the goods app, without interrupting edits.
 let pickupResumePending=false;
 function refreshGoodsOnResume(){
- if(pickupResumePending||document.visibilityState!=='visible'||!main.querySelector('#pickupFilter'))return;
+ if(pickupResumePending||document.visibilityState!=='visible'||!main.querySelector('#pickupFilter')||!user||user.role==='accountant')return;
  if(main.querySelector('input:focus,textarea:focus,select:focus,button:focus'))return;
  pickupResumePending=true;
  pickups().catch(()=>{}).finally(()=>{pickupResumePending=false;});
