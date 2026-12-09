@@ -23,3 +23,9 @@ details{border-top:1px solid #dce7e3;padding:.9rem 0}summary{font-weight:650;cur
 .report-table caption{text-align:left;padding:.5rem 0;color:#435f63;font-size:.9rem}.report-table th{background:#edf5f0;font-size:.9rem}.report-table td:last-child{white-space:normal;min-width:14rem;max-width:30rem;overflow-wrap:anywhere}.report-table td{font-variant-numeric:tabular-nums;vertical-align:top}
 .empty-state{padding:1rem 0;line-height:1.6}button:disabled{cursor:not-allowed}button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible,.wrap:focus-visible{outline:3px solid #37796c;outline-offset:3px}
 @media(max-width:42rem){.report-stats{grid-template-columns:repeat(2,minmax(0,1fr));gap:.5rem}.report-stats p{padding:.65rem}.report-actions button{flex-basis:100%}.report-details{grid-template-columns:minmax(0,1fr) minmax(6rem,auto)}.report-details dt,.report-details dd{font-size:.9rem}.report-heading .badge{font-size:.85rem}.row label{flex-basis:100%}.login-card{margin-top:.8rem}}
+
+.badge.age-green{background:#c9f2d3;color:#202020}
+.badge.age-orange{background:#ffe0a6;color:#202020}
+.badge.age-red{background:#f8c7c7;color:#202020}
+#list details{margin:.65rem 0}
+#list summary{cursor:pointer}

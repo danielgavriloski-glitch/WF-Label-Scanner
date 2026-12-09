@@ -5,7 +5,7 @@ import {handleApi, type Env} from '../src/api.ts';
 
 const db=new DatabaseSync(':memory:');
 let failStatement:RegExp|null=null;
-for(const migration of ['0001_shared','0002_device','0003_auth','0004_reports','0005_accounting_snapshots'])db.exec(readFileSync(new URL('../migrations/'+migration+'.sql',import.meta.url),'utf8'));
+for(const migration of ['0001_shared','0002_device','0003_auth','0004_reports','0005_accounting_snapshots','0006_goods_push','0007_pickup_event_indexes'])db.exec(readFileSync(new URL('../migrations/'+migration+'.sql',import.meta.url),'utf8'));
 function prepare(q:string,args:unknown[]=[]):ReturnType<Env['DB']['prepare']>{
  return {
   bind:(...a)=>prepare(q,a),
@@ -187,7 +187,7 @@ async function phone(path:string,method:string,body?:unknown){
  return handleApi(new Request(site+path,{method,headers:{Authorization:'Bearer '+device.token,'Content-Type':'application/json'},...(body===undefined?{}:{body:JSON.stringify(body)})}),env);
 }
 const deviceCapabilities=await phone('/api/device/status','GET');assert.equal(deviceCapabilities.status,200);
-assert.deepEqual(await deviceCapabilities.json(),{ok:true,hoursSnapshotVersion:2,sharedPickupsVersion:1});
+assert.deepEqual(await deviceCapabilities.json(),{ok:true,hoursSnapshotVersion:2,sharedPickupsVersion:1,sharedPickupWritesVersion:2});
 assert.equal((await phone('/api/hours/sync','POST',{rows:[hour],revision:4})).status,200);
 assert.equal((await phone('/api/pickups/import','POST',{items:[old]})).status,200);
 assert.equal((await phone('/api/hours'+query,'GET')).status,401);
@@ -243,6 +243,54 @@ await expect(call('driver1','/api/pickups/'+old.id,'DELETE',{}),200);
 assert.equal((await phone('/api/pickups/import','POST',{items:[old]})).status,200);
 assert.ok(!(await expect(call('driver1','/api/pickups'),200)).some((x:any)=>x.id===old.id));
 assert.equal((await phone('/api/device/pickups','POST',{id:old.id,status:'Подигната',updatedAt:(await phoneChange.json()).updated_at})).status,404);
+// Actual Worker API with isolated SQLite/D1 adapter: web ↔ APK HTTP contract.
+const readWeb=async(id:string)=>(await expect(call('driver1','/api/pickups'),200)).find((x:any)=>x.id===id);
+const readPhone=async(id:string)=>(await (await phone('/api/device/pickups','GET')).json()).items.find((x:any)=>x.id===id);
+const originalCreated='2026-10-01T09:10:00.000Z',originalPicked='2026-10-04T12:34:56.000Z';
+const native={...old,id:'cargo_roundtrip',createdAt:originalCreated,pickedAt:originalPicked};
+assert.equal((await phone('/api/pickups/import','POST',{items:[native]})).status,200);
+const first=await readWeb(native.id);
+assert.equal(first.created_at,originalCreated);
+assert.equal(first.picked_at,originalPicked);
+assert.equal((await readPhone(native.id)).picked_at,originalPicked);
+const rowPath='/api/pickups/'+native.id;
+const webEdit={operation:'edit',updatedAt:first.updated_at,location:'Струга',description:'Променета роба',contact:'Договорен контакт',notes:'Само споделена белешка'};
+await expect(call('accountant',rowPath,'PATCH',webEdit),403);
+const edited=await expect(call('driver1',rowPath,'PATCH',webEdit),200);
+assert.equal((await readPhone(native.id)).location,'Струга');
+assert.equal((await readPhone(native.id)).picked_at,originalPicked);
+assert.equal((await phone('/api/device/pickups','POST',{id:native.id,operation:'edit',updatedAt:first.updated_at,location:'Стара измена',description:'Тест'})).status,409);
+const nativeEdit={id:native.id,operation:'edit',updatedAt:edited.updated_at,location:'Охрид',description:'Ажурирано од телефон',notes:'PRIVATE_PHONE_NOTE'};
+const changed=await (await phone('/api/device/pickups','POST',nativeEdit)).json();
+assert.equal((await readWeb(native.id)).description,'Ажурирано од телефон');
+assert.equal((await readWeb(native.id)).notes,webEdit.notes);
+assert.equal((await readWeb(native.id)).created_at,originalCreated);
+assert.equal((await readWeb(native.id)).picked_at,originalPicked);
+const undo=await expect(call('driver1',rowPath,'PATCH',{status:'За подигање',updatedAt:changed.updated_at}),200);
+assert.equal((await readPhone(native.id)).picked_at,null);
+const rePicked='2026-10-05T10:12:13.000Z';
+const pickup=await phone('/api/device/pickups','POST',{id:native.id,status:'Подигната',updatedAt:undo.updated_at,pickedAt:rePicked});
+assert.equal(pickup.status,200);
+assert.equal((await readWeb(native.id)).picked_at,rePicked);
+const pickupRevision=(await pickup.json()).updated_at;
+assert.equal((await phone('/api/device/pickups','POST',{id:native.id,operation:'delete',updatedAt:undo.updated_at})).status,409);
+assert.equal((await phone('/api/device/pickups','POST',{id:native.id,operation:'delete',updatedAt:pickupRevision})).status,200);
+assert.ok((await readPhone(native.id)).deleted_at);
+assert.equal((await phone('/api/pickups/import','POST',{items:[native]})).status,200);
+assert.equal(await readWeb(native.id),undefined,'A stale phone backup cannot resurrect a deleted record.');
+// Reconciliation repairs only known legacy timestamps; all other state is retained.
+const dates={...native,id:'cargo_legacy_dates'};
+assert.equal((await phone('/api/pickups/import','POST',{items:[{...dates,createdAt:undefined,pickedAt:undefined}]})).status,200);
+const legacyDates=await readWeb(dates.id);
+assert.notEqual(legacyDates.created_at,originalCreated);
+assert.equal(legacyDates.picked_at,null);
+assert.equal((await phone('/api/pickups/import','POST',{items:[dates]})).status,200);
+const repaired=await readWeb(dates.id);
+assert.equal(repaired.created_at,originalCreated);
+assert.equal(repaired.picked_at,originalPicked);
+assert.equal(repaired.updated_at,legacyDates.updated_at);
+assert.equal((await phone('/api/pickups/import','POST',{items:[{...dates,createdAt:'2025-01-01T10:00:00.000Z'}]})).status,200);
+assert.equal((await readWeb(dates.id)).created_at,originalCreated);
 for(let i=0;i<105;i++)db.prepare('INSERT INTO pickups VALUES(?,?,?,?,?,?,?,?,?,NULL)').run('cargo_page_'+String(i).padStart(3,'0'),'Синтетички магацин','Тест','','','За подигање','test',new Date().toISOString(),new Date().toISOString());
 const pagedIds:string[]=[];let cursor:string|null='';
 do{

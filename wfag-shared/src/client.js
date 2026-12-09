@@ -1,3 +1,4 @@
+import {pickupAgeClass,newestGoods} from './goods-view.js';
 import {csv,createReport,totals,reportSheet,renderPdfDocument,dailyHeaders,dailyRow,minutesText,signedMinutes,dayText,monthBounds,validateRange,tripArrival} from './accounting-report.mjs';
 import {jsPDF} from 'jspdf';
 import '../../app/src/main/assets/xlsx.js';
@@ -14,7 +15,7 @@ function appIdentity(role=expectedRole){
 }
 appIdentity();
 const statuses=['За подигање','Подигната','Не треба да се подига'];
-let user=null,viewNumber=0, activeOnly=true;
+let user=null,viewNumber=0, pickupView='active',goodsMutations=0;
 let pickupRefreshTimer=null, pickupLastSeen=new Map(), pickupSnapshotReady=false;
 let installEvent=null,installed=false;
 const standalone=()=>installed||window.matchMedia('(display-mode: standalone)').matches||navigator.standalone===true;
@@ -41,11 +42,9 @@ function setupInstall(){
 const safe=(x)=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const msg=x=>{note.textContent=x;};
 const wrap=(fn)=>async ev=>{ev?.preventDefault();try{await fn(ev);}catch(err){msg(err.message);}};
-const timing=new Intl.DateTimeFormat('mk-MK',{dateStyle:'medium',timeStyle:'short',timeZone:'Europe/Skopje'});
+const timing=new Intl.DateTimeFormat('mk-MK',{dateStyle:'medium',timeStyle:'short',hourCycle:'h23',timeZone:'Europe/Skopje'});
 const fmt=new Intl.DateTimeFormat('en-CA',{year:'numeric',month:'2-digit',day:'2-digit',timeZone:'Europe/Skopje'});
 const dateNow=()=>fmt.format(new Date());
-const pickupAgeDays=(created,now=new Date())=>{const day=value=>new Intl.DateTimeFormat('en-CA',{year:'numeric',month:'2-digit',day:'2-digit',timeZone:'Europe/Skopje'}).format(value);const a=Date.parse(created);if(!Number.isFinite(a))return null;return Math.max(0,Math.round((Date.parse(day(now)+'T00:00:00Z')-Date.parse(day(new Date(a))+'T00:00:00Z'))/86400000));};
-const pickupAgeStyle=created=>{const age=pickupAgeDays(created);return age===null?'':age>=14?'background:#f8c7c7;color:#202020;':age>=7?'background:#ffe0a6;color:#202020;':'background:#c9f2d3;color:#202020;';};
 const hh=minutesText;
 async function api(path,method='GET',body){
  if(typeof window.WFAG_RPC==='function')return window.WFAG_RPC(path,method,body);
@@ -58,16 +57,50 @@ const onclick=(id,fn)=>{$(id).onclick=wrap(fn);};
 const onsubmit=(id,fn)=>{$(id).onsubmit=wrap(fn);};
 const field=(label,id,attrs='')=>'<label>'+label+'<input id="'+id+'" '+attrs+'></label>';
 function panel(title,body){main.innerHTML='<h1>'+title+'</h1>'+body;}
-async function enableGoodsNotifications(){
+function setupGoodsNotifications(){
+ if(window.WFAG_RPC||!['owner','colleague'].includes(user?.role))return;
+ const notify=document.createElement('button');
+ notify.className='secondary';notify.textContent='Дозволи известувања';notify.disabled=true;
+ nav.append(notify);
  if(!('serviceWorker' in navigator)||!('Notification' in window)||!('PushManager' in window)){
-  msg('Овој прелистувач не поддржува push-известувања.');return;
+  notify.textContent='Известувања: отвори од почетниот екран';
+  return;
  }
- const permission=await Notification.requestPermission();
- if(permission!=='granted'){msg('Известувањата не се дозволени на телефонот.');return;}
- await navigator.serviceWorker.register('/push-sw.js',{scope:'/'});
- const registration=await navigator.serviceWorker.ready;
- if(!registration.pushManager)throw Error('PushManager не е достапен на овој телефон.');
- msg('Дозволата е зачувана. За известувања кога апликацијата е затворена, сè уште треба серверска регистрација.');
+ void (async()=>{
+  const {publicKey}=await api('/goods-push/key');
+  if(!publicKey){notify.textContent='Известувањата не се вклучени';return;}
+  const worker=await navigator.serviceWorker.register('/sw.js');
+  const registration=worker.active?worker:await navigator.serviceWorker.ready;
+  const manager=registration.pushManager;
+  const key=Uint8Array.from(atob(publicKey.replaceAll('-','+').replaceAll('_','/')+'='.repeat((4-publicKey.length%4)%4)),v=>v.charCodeAt(0));
+  const existing=await manager.getSubscription();
+  let enabled=false;
+  const register=async subscription=>{
+   await api('/goods-push/subscription','PUT',subscription.toJSON());
+   enabled=true;notify.textContent='Исклучи известувања';
+  };
+  if(existing&&Notification.permission==='granted'){
+   try{await register(existing);}catch{/* explicitly retry from the button */}
+  }
+  notify.disabled=false;
+  notify.onclick=wrap(async()=>{
+   notify.disabled=true;
+   try{
+    if(enabled){
+     const subscription=await manager.getSubscription();
+     if(subscription){
+      await api('/goods-push/subscription','DELETE',{endpoint:subscription.endpoint});
+      await subscription.unsubscribe();
+     }
+     enabled=false;notify.textContent='Дозволи известувања';msg('Известувањата се исклучени.');
+    }else {
+     // subscribe must run directly in the click handler for iOS permission.
+     const subscription=await manager.subscribe({userVisibleOnly:true,applicationServerKey:key});
+     await register(subscription);msg('Известувањата се вклучени.');
+    }
+   }finally{notify.disabled=false;}
+  });
+ })().catch(()=>{notify.textContent='Известувањата не се достапни';});
 }
 function setupNav(){
  appIdentity(user.role);
@@ -78,10 +111,14 @@ function setupNav(){
   const signout=document.createElement('button');signout.textContent='Одјави се';signout.className='secondary';signout.onclick=wrap(async()=>{await api('/logout','POST',{});location.reload();});nav.append(signout);
  }
  setupInstall();
- if(user.role==='colleague'&&!window.WFAG_RPC){const notify=document.createElement('button');notify.className='secondary';notify.textContent='Дозволи известувања';notify.onclick=wrap(enableGoodsNotifications);nav.append(notify);}
+ setupGoodsNotifications();
 }
-async function pickups(){
- const seq=++viewNumber,list=await api('/pickups');if(seq!==viewNumber)return;
+const goodsBusy=()=>goodsMutations>0||!!main.querySelector('details[open],input:focus,textarea:focus,select:focus,button:focus')||['loc','description','contact','notes'].some(id=>$(id)?.value);
+const mutateGoods=async (path,method,body)=>{goodsMutations++;try{return await api(path,method,body);}finally{goodsMutations--;}};
+async function pickups(background=false){
+ background=background===true;
+ if(background&&goodsBusy())return;
+ const seq=background?viewNumber:++viewNumber,list=await api('/pickups');if(seq!==viewNumber||(background&&(!main.querySelector('#pickupFilter')||goodsBusy())))return;
  // Keep the active goods screen in sync while open; never notify on first load.
  if(pickupSnapshotReady){
   const changed=list.filter(x=>pickupLastSeen.get(x.id)!==x.updated_at);
@@ -91,15 +128,23 @@ async function pickups(){
  }
  pickupLastSeen=new Map(list.map(x=>[x.id,x.updated_at]));
  pickupSnapshotReady=true;
- panel('Роба за подигање',`<section class="card"><form id="newPickup"><h2>Додај роба</h2><div class="row">${field('Од каде','loc','required maxlength=500')}${field('Што треба да се подигне','description','required maxlength=2000')}</div><div class="row">${field('Контакт (по избор)','contact','maxlength=200')}${field('Белешка (по избор)','notes','maxlength=4000')}</div><button>Додај на заедничката листа</button></form></section><div class="row"><h2>Сите внесени товари</h2><button class="secondary" id="refresh">Освежи</button><label><span>Приказ</span><select id="pickupFilter"><option value="1" ${activeOnly?'selected':''}>За подигање</option><option value="0" ${!activeOnly?'selected':''}>Подигната роба и историја</option></select></label></div><div id="list"></div>`);
+ panel('Роба за подигање',`<section class="card"><form id="newPickup"><h2>Додај роба</h2><div class="row">${field('Од каде','loc','required maxlength=500')}${field('Што треба да се подигне','description','required maxlength=2000')}</div><div class="row">${field('Контакт (по избор)','contact','maxlength=200')}${field('Белешка (по избор)','notes','maxlength=4000')}</div><button>Додај на заедничката листа</button></form></section><div class="row"><h2>Сите внесени товари</h2><button class="secondary" id="refresh">Освежи</button><label><span>Приказ</span><select id="pickupFilter"><option value="active" ${pickupView==='active'?'selected':''}>За подигање</option><option value="picked" ${pickupView==='picked'?'selected':''}>Подигната роба</option><option value="cancelled" ${pickupView==='cancelled'?'selected':''}>Не треба да се подига</option></select></label></div><div id="list"></div>`);
  const draw=()=>{
-  const visible=list.filter(x=>activeOnly?x.status===statuses[0]:x.status!==statuses[0]).sort((a,b)=>{const activeA=a.status===statuses[0],activeB=b.status===statuses[0];if(activeA!==activeB)return activeA?-1:1;return Date.parse(b.created_at||b.updated_at)-Date.parse(a.created_at||a.updated_at);});
-  $('list').innerHTML=visible.map(x=>`<article class="card"><span class="badge" style="${x.status===statuses[0]?pickupAgeStyle(x.created_at||x.updated_at):''}">${safe(x.status)}</span><h2>${safe(x.location)}</h2><p>${safe(x.description)}</p>${x.contact?'<p>Контакт: '+safe(x.contact)+'</p>':''}${x.notes?'<p>'+safe(x.notes)+'</p>':''}<p class="muted">Додадено: ${safe(timing.format(new Date(x.created_at||x.updated_at)))} · ${x.status===statuses[1]?'Подигнато: ':'Последна промена: '}${safe(timing.format(new Date(x.status===statuses[1]?(x.picked_at||x.updated_at):x.updated_at)))}</p><label>Смени статус<select data-pickup="${safe(x.id)}">${statuses.map(s=>'<option'+(s===x.status?' selected':'')+'>'+s+'</option>').join('')}</select></label>${['owner','colleague'].includes(user.role)?'<button class="secondary" data-delete="'+safe(x.id)+'">Отстрани</button>':''}</article>`).join('')||'<p>Нема роба за овој приказ.</p>';
-  $('list').querySelectorAll('[data-pickup]').forEach(el=>el.onchange=wrap(async()=>{const old=list.find(x=>x.id===el.dataset.pickup),next=el.value;el.disabled=true;try{await api('/pickups/'+old.id,'PATCH',{status:next,updatedAt:old.updated_at});msg('Статусот е зачуван.');await pickups();}catch(err){el.value=old.status;throw err;}finally{el.disabled=false;}}));
-  $('list').querySelectorAll('[data-delete]').forEach(el=>el.onclick=wrap(async()=>{if(!confirm('Да го отстранам товарот од споделената листа?'))return;await api('/pickups/'+el.dataset.delete,'DELETE',{});await pickups();}));
+  const visible=newestGoods(list.filter(x=>x.status===statuses[['active','picked','cancelled'].indexOf(pickupView)]));
+  const shownDate=v=>v&&Number.isFinite(Date.parse(v))?safe(timing.format(new Date(v))):'Непознат датум';
+  const edit=(label,name,value,max,required=false)=>'<label>'+label+'<input name="'+name+'" maxlength="'+max+'" '+(required?'required ':'')+'value="'+safe(value||'')+'"></label>';
+  $('list').innerHTML=visible.map(x=>`<article class="card"><span class="badge ${x.status===statuses[0]?pickupAgeClass(x.created_at||x.updated_at):''}">${safe(x.status)}</span><h2>${safe(x.location)}</h2><p>${safe(x.description)}</p>${x.contact?'<p>Контакт: '+safe(x.contact)+'</p>':''}${x.notes?'<p>'+safe(x.notes)+'</p>':''}<p class="muted">Додадено: ${shownDate(x.created_at||x.updated_at)} · ${x.status===statuses[1]?'Подигнато: '+shownDate(x.picked_at):'Последна промена: '+shownDate(x.updated_at)}</p><label>Смени статус<select data-pickup="${safe(x.id)}">${statuses.map(s=>'<option'+(s===x.status?' selected':'')+'>'+s+'</option>').join('')}</select></label>${window.WFAG_RPC?'':`<details><summary>Измени роба</summary><form data-edit="${safe(x.id)}">${edit('Од каде','location',x.location,500,true)}${edit('Што треба да се подигне','description',x.description,2000,true)}${edit('Контакт','contact',x.contact,200)}${edit('Белешка','notes',x.notes,4000)}<button>Зачувај промени</button></form></details>`}${['owner','colleague'].includes(user.role)?'<button class="secondary" data-delete="'+safe(x.id)+'">Отстрани</button>':''}</article>`).join('')||'<p>Нема роба за овој приказ.</p>';
+  $('list').querySelectorAll('[data-edit]').forEach(form=>form.onsubmit=wrap(async()=>{
+   const old=list.find(x=>x.id===form.dataset.edit);
+   const fields=Object.fromEntries(new FormData(form));
+   await mutateGoods('/pickups/'+old.id,'PATCH',{...fields,operation:'edit',updatedAt:old.updated_at});
+   msg('Промените се зачувани.');await pickups();
+  }));
+  $('list').querySelectorAll('[data-pickup]').forEach(el=>el.onchange=wrap(async()=>{const old=list.find(x=>x.id===el.dataset.pickup),next=el.value;el.disabled=true;try{await mutateGoods('/pickups/'+old.id,'PATCH',{status:next,updatedAt:old.updated_at});msg('Статусот е зачуван.');await pickups();}catch(err){el.value=old.status;throw err;}finally{el.disabled=false;}}));
+  $('list').querySelectorAll('[data-delete]').forEach(el=>el.onclick=wrap(async()=>{if(!confirm('Да го отстранам товарот од споделената листа?'))return;const old=list.find(x=>x.id===el.dataset.delete);await mutateGoods('/pickups/'+old.id,'DELETE',{updatedAt:old.updated_at});await pickups();}));
  };
- $('pickupFilter').onchange=()=>{activeOnly=$('pickupFilter').value==='1';draw();};draw();onclick('refresh',pickups);
- onsubmit('newPickup',async()=>{const b={location:$('loc').value,description:$('description').value,contact:$('contact').value,notes:$('notes').value};await api('/pickups','POST',b);msg('Товарот е додаден.');await pickups();});
+ $('pickupFilter').onchange=()=>{pickupView=$('pickupFilter').value;draw();};draw();onclick('refresh',()=>pickups());
+ onsubmit('newPickup',async()=>{const b={location:$('loc').value,description:$('description').value,contact:$('contact').value,notes:$('notes').value};await mutateGoods('/pickups','POST',b);msg('Товарот е додаден.');await pickups();});
 }
 function download(name,data,mime){const blob=new Blob([data],{type:mime}),u=URL.createObjectURL(blob),a=document.createElement('a');a.href=u;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(u),6000);}
 let fontData;
@@ -277,16 +322,16 @@ async function start(){
  if(user.role==='accountant')await hours();else {
   await pickups();
   // Refresh only while the goods screen is active and visible.
-  pickupRefreshTimer=setInterval(()=>{if(document.visibilityState==='visible'&&main.querySelector('#pickupFilter')&&!main.querySelector('input:focus,textarea:focus,select:focus,button:focus'))pickups().catch(()=>{});},30000);
+  pickupRefreshTimer=setInterval(()=>{if(document.visibilityState==='visible'&&main.querySelector('#pickupFilter'))refreshGoodsOnResume();},30000);
  }
 }
 // Refresh promptly when returning to the goods app, without interrupting edits.
 let pickupResumePending=false;
 function refreshGoodsOnResume(){
  if(pickupResumePending||document.visibilityState!=='visible'||!main.querySelector('#pickupFilter')||!user||user.role==='accountant')return;
- if(main.querySelector('input:focus,textarea:focus,select:focus,button:focus'))return;
+ if(goodsBusy())return;
  pickupResumePending=true;
- pickups().catch(()=>{}).finally(()=>{pickupResumePending=false;});
+ pickups(true).catch(()=>{}).finally(()=>{pickupResumePending=false;});
 }
 document.addEventListener('visibilitychange',refreshGoodsOnResume);
 window.addEventListener('focus',refreshGoodsOnResume);

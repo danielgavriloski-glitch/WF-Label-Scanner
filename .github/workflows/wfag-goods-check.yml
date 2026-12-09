@@ -1,0 +1,35 @@
+name: WFAG goods test branch
+on:
+  push:
+    branches:
+      - feature/wfag-goods-age-history-20261209
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  isolated-goods-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Test Android sharing contracts
+        run: node scripts/ci/test-current-android.mjs
+      - name: Install report font
+        run: sudo apt-get update -qq && sudo apt-get install -y fonts-dejavu-core
+      - name: Check synthetic data and build portal
+        working-directory: wfag-shared
+        run: |
+          npm ci
+          npm test
+          npm run test:push
+          node tests/accounting-report.test.mjs
+          npm run build
+      - name: Test the phone-sized web apps
+        working-directory: wfag-shared
+        run: |
+          npx playwright install --with-deps chromium
+          node tests/browser-smoke.cjs
+          npm run test:push:browser

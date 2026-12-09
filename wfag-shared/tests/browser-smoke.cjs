@@ -31,13 +31,20 @@ vm.runInContext(fs.readFileSync(path.join(project,'app/src/main/assets/shared-ui
 const fixture=JSON.parse(JSON.stringify(sandbox.window.WFShared.packet(state,now)));
 const errors=[],calls=[],events=[];
 const codes={accountant:'a'.repeat(64),colleague:'b'.repeat(64)};
-let goods=[{id:'test-pickup',location:'Тест магацин',description:'Синтетичка роба',status:'За подигање',updated_at:'2026-12-04T18:00:00Z'}];
+const pending={description:'Синтетичка роба',status:'За подигање',updated_at:'2026-12-04T18:00:00Z'};
+let goods=[
+ {...pending,id:'old-pickup',location:'Стар магацин',created_at:'2026-11-20T18:00:00Z'},
+ {...pending,id:'test-pickup',location:'Тест магацин',created_at:'2026-12-04T16:00:00Z'},
+ {...pending,id:'mid-pickup',location:'Среден магацин',created_at:'2026-11-27T18:00:00Z'},
+];
 const mime={'.js':'application/javascript','.css':'text/css','.ttf':'font/ttf','.webmanifest':'application/manifest+json','.svg':'image/svg+xml','.png':'image/png'};
 const server=http.createServer((request,response)=>{
  const name=new URL(request.url,'http://localhost').pathname;
  const file=path.resolve(publicRoot,'.'+(name==='/'?'/index.html':name));
  if(!file.startsWith(publicRoot+path.sep)){response.writeHead(403);response.end();return;}
- try{response.setHeader('content-type',mime[path.extname(file)]||'text/html');response.end(fs.readFileSync(file));}
+ try{
+  response.setHeader('content-security-policy',"default-src 'self'; script-src 'self'; connect-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'");
+  response.setHeader('content-type',mime[path.extname(file)]||'text/html');response.end(fs.readFileSync(file));}
  catch{response.writeHead(404);response.end('Not found');}
 });
 let browser;
@@ -78,7 +85,16 @@ async function main(){
   else if(pathname==='/api/reports/received'){assert.equal(role,'accountant');body=[{id:'a'.repeat(64),date_from:'2026-12-01',date_to:'2026-12-31',delivered_at:'2026-12-04T18:00:00Z'}];}
   else if(pathname.startsWith('/api/reports/received/'))body={from:'2026-12-01',to:'2026-12-31',rows:fixture.rows.filter(row=>row.day>='2026-12-01'&&row.day<='2026-12-31'),metadata:fixture.metadata};
   else if(pathname==='/api/pickups'){assert.equal(role,'colleague');body=goods;}
-  else if(pathname==='/api/pickups/test-pickup'&&method==='DELETE'){assert.equal(role,'colleague');goods=[];body={ok:true};}
+  else if(pathname.startsWith('/api/pickups/')&&method==='PATCH'){
+   assert.equal(role,'colleague');
+   const row=goods.find(x=>x.id===pathname.split('/').at(-1)),incoming=request.postDataJSON();
+   assert.equal(incoming.updatedAt,row.updated_at);
+   if(incoming.operation==='edit')Object.assign(row,{location:incoming.location,description:incoming.description});
+   else if(incoming.status==='Подигната')Object.assign(row,{status:incoming.status,picked_at:'2026-12-04T18:45:00.000Z'});
+   row.updated_at='2026-12-04T18:45:00.000Z';
+   body={ok:true};
+  }
+  else if(pathname.startsWith('/api/pickups/')&&method==='DELETE'){assert.equal(role,'colleague');goods=goods.filter(x=>x.id!==pathname.split('/').at(-1));body={ok:true};}
   else{status=404;body={error:'Unknown synthetic route'};}
   await route.fulfill({status,headers,contentType:'application/json',body:JSON.stringify(body)});
  });
@@ -128,6 +144,20 @@ async function main(){
  assert.equal(await pickup.locator('link[rel=manifest]').getAttribute('href'),'/roba.webmanifest');
  assert.equal(await pickup.getByRole('button',{name:'Часови и извештаи',exact:true}).count(),0);
  await noPageOverflow(pickup);
+ const cards=pickup.locator('#list article');
+ assert.deepEqual(await cards.locator('h2').allTextContents(),['Тест магацин','Среден магацин','Стар магацин']);
+ assert.deepEqual(await cards.locator('.badge').evaluateAll(nodes=>nodes.map(node=>getComputedStyle(node).backgroundColor)),
+  ['rgb(201, 242, 211)','rgb(255, 224, 166)','rgb(248, 199, 199)']);
+ const editable=cards.filter({hasText:'Тест магацин'});
+ await editable.getByText('Измени роба',{exact:true}).click();
+ await editable.getByLabel('Од каде').fill('Променет магацин');
+ await editable.getByRole('button',{name:'Зачувај промени'}).click();
+ await pickup.getByRole('heading',{name:'Променет магацин',exact:true}).waitFor();
+ await pickup.locator('[data-pickup=test-pickup]').selectOption('Подигната');
+ await pickup.getByRole('heading',{name:'Променет магацин',exact:true}).waitFor({state:'hidden'});
+ await pickup.getByLabel('Приказ').selectOption('picked');
+ await pickup.getByRole('heading',{name:'Променет магацин',exact:true}).waitFor();
+ assert.match(await cards.first().innerText(),/Подигнато:.*19:45/);
  await pickup.locator('[data-delete=test-pickup]').click();
  await pickup.getByText('Нема роба за овој приказ.',{exact:true}).waitFor();
  await account.reload();await account.locator('#pdfWork').waitFor();

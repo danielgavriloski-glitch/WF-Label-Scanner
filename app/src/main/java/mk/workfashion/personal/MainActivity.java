@@ -295,9 +295,10 @@ public class MainActivity extends Activity {
                         if(response.has("items"))result.put("items",response.getJSONArray("items"));
                         if(response.has("nextCursor"))result.put("nextCursor",response.get("nextCursor"));
                         if(response.has("updated_at"))result.put("updated_at",response.getString("updated_at"));
+                        for(String field:new String[]{"picked_at","deleted_at"})if(!response.isNull(field))result.put(field,response.getString(field));
                         if(response.has("status"))result.put("pickupStatus",response.getString("status"));
                     }
-                    for(String field:new String[]{"committed","stale","revision","processed","conflicts","hoursSnapshotVersion","sharedPickupsVersion"})if(response.has(field))result.put(field,response.get(field));
+                    for(String field:new String[]{"committed","stale","revision","processed","conflicts","hoursSnapshotVersion","sharedPickupsVersion","sharedPickupWritesVersion"})if(response.has(field))result.put(field,response.get(field));
                     if(activation&&!token.equals(prefs.getString("activation_pending","")))throw new Exception("Поврзувањето веќе е сменето.");
                     if(pairing)prefs.edit().remove("activation_pending").remove("activation_until").remove("password_colleague").remove("password_accountant").putString("origin",base).putString("token",token).apply();
                     result.put("ok",true);

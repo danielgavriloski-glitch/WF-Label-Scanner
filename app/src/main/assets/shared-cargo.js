@@ -57,7 +57,7 @@ function remote(items){
   if(!stamp(raw.created_at)||!stamp(raw.updated_at)||Date.parse(raw.updated_at)<Date.parse(raw.created_at))fail();
   const deleted=raw.deleted_at==null||raw.deleted_at===''?null:raw.deleted_at;
   if(deleted!==null&&(!stamp(deleted)||Date.parse(deleted)<Date.parse(raw.created_at)))fail();
-  const result={id:raw.id,status:raw.status,created_at:raw.created_at,updated_at:raw.updated_at,deleted_at:deleted,
+  const result={id:raw.id,status:raw.status,created_at:raw.created_at,updated_at:raw.updated_at,deleted_at:deleted,picked_at:stamp(raw.picked_at)?raw.picked_at:null,
    location:text(raw.location,500,true),description:text(raw.description,2000,true),contact:text(raw.contact,200),
    notes:text(raw.notes,4000),created_by:text(raw.created_by,320)};
   size+=result.location.length+result.description.length+result.contact.length+result.notes.length+result.created_by.length;
@@ -78,23 +78,34 @@ const dirty=s=>baseline(s)&&sharedStatus(s.status)!==s.sharedStatus;
 const removed=s=>!!(s.sharedDeletedAt||s.deletedAt||s.deleted_at||s.deleted);
 const revision=r=>Math.max(Date.parse(r.updated_at),r.deleted_at?Date.parse(r.deleted_at):0);
 const stale=(s,r)=>baseline(s)&&revision(r)<Date.parse(s.sharedUpdatedAt);
-function patches(log,items){
+// Only the fields already exposed by import may travel from Android.
+function editFields(s){const company=text(s.company,200,true);return {location:text(s.location,500).trim()||company,description:text(s.goods,2000).trim()||company};}
+const sameFields=(a,b)=>a.location===b.location&&a.description===b.description;
+function patches(log,items,writes=1){
  const indexed=index(log),out=[];
  for(const r of items){
   const s=find(indexed,r);
-  if(!s||removed(s)||r.deleted_at||!dirty(s)||stale(s,r))continue;
+  if(!s||removed(s)||r.deleted_at||stale(s,r))continue;
   if(r.updated_at===s.sharedUpdatedAt&&r.status===s.sharedStatus){
-   out.push({id:r.id,status:sharedStatus(s.status),expectedUpdatedAt:s.sharedUpdatedAt});
+   const expectedUpdatedAt=s.sharedUpdatedAt;
+   if(s.localDeletedAt){if(writes===2)out.push({id:r.id,operation:'delete',expectedUpdatedAt});continue;}
+   if(writes===2&&s.sharedDraft&&!sameFields(editFields(s),r)){out.push({id:r.id,operation:'edit',...editFields(s),expectedUpdatedAt});continue;}
+   if(dirty(s)){
+    const status=sharedStatus(s.status), pickedAt=stamp(s.pickedAt)?new Date(s.pickedAt).toISOString():null;
+    out.push({id:r.id,status,expectedUpdatedAt,...(writes===2&&status===SHARED[1]&&pickedAt?{pickedAt}:{})});
+   }
   }
  }
  return out;
 }
-function plan(log,items){return patches(local(log),remote(items));}
+function plan(log,items,writes=1){return patches(local(log),remote(items),writes);}
 function provenance(s,r,reason){
  return {id:s.id,sharedId:r.id,reason,localStatus:s.status,localSharedStatus:sharedStatus(s.status),
   localUpdatedAt:typeof s.updatedAt==='string'?s.updatedAt:null,
   baselineStatus:s.sharedStatus??null,baselineUpdatedAt:s.sharedUpdatedAt??null,
-  remoteStatus:r.status,remoteUpdatedAt:r.updated_at,remoteDeletedAt:r.deleted_at};
+  remoteStatus:r.status,remoteUpdatedAt:r.updated_at,remoteDeletedAt:r.deleted_at,
+  ...(s.sharedDraft?{localFields:{company:s.company,goods:s.goods,location:s.location}}:{}),
+  ...(s.localDeletedAt?{localDeletedAt:s.localDeletedAt}:{})};
 }
 function remember(s,conflict,conflicts){
  // Never replace the local audit/history fields or silently discard an older conflict.
@@ -105,10 +116,12 @@ function remember(s,conflict,conflicts){
 function metadata(s,r){
  s.sharedId=r.id;s.sharedUpdatedAt=r.updated_at;s.sharedStatus=r.status;
  s.sharedOrigin=UUID.test(r.id)?'web':'native';s.sharedContact=r.contact;
+ if(r.picked_at)s.sharedPickedAt=r.picked_at;
+ if(r.status!==SHARED[1])delete s.sharedPickedAt;
  s.sharedDetails={location:r.location,description:r.description,contact:r.contact,notes:r.notes,createdBy:r.created_by,createdAt:r.created_at};
 }
-function merge(log,items){
- const original=local(log),all=remote(items),pending=patches(original,all),next=clone(original),indexed=index(next),conflicts=[];
+function merge(log,items,writes=1){
+ const original=local(log),all=remote(items),pending=patches(original,all,writes),next=clone(original),indexed=index(next),conflicts=[];
  let imported=0,updated=0,deleted=0,ignoredStale=0;
  for(const r of all){
   let s=find(indexed,r);
@@ -117,6 +130,7 @@ function merge(log,items){
    s={id:localId(r.id),company:r.location.trim().slice(0,200),goods:r.description,location:r.location,notes:r.notes,
     status:localStatus(r.status),createdAt:r.created_at,updatedAt:r.updated_at,dueDate:'',packages:0,pickedPackages:0,
     weightKg:null,documents:[],warehouseId:'',visitIds:[]};
+   if(r.status===SHARED[1]&&r.picked_at)s.pickedAt=r.picked_at;
    metadata(s,r);if(r.deleted_at){s.sharedDeletedAt=r.deleted_at;deleted++;}
    next.shipments.push(s);indexed.ids.set(s.id,s);indexed.shared.set(identity(r.id),s);imported++;continue;
   }
@@ -125,18 +139,39 @@ function merge(log,items){
   if(removed(s)){ignoredStale++;continue;}
   if(stale(s,r)){ignoredStale++;continue;}
   const before=JSON.stringify(s),isDirty=dirty(s),sameRevision=r.updated_at===s.sharedUpdatedAt&&r.status===s.sharedStatus;
+  const draftChanged=s.sharedDraft&&!sameFields(editFields(s),r);
   if(r.deleted_at){
-   if(isDirty)remember(s,provenance(s,r,'server_deleted'),conflicts);
-   s.sharedDeletedAt=r.deleted_at;deleted++;
+   if(isDirty||draftChanged)remember(s,provenance(s,r,'server_deleted'),conflicts);
+   s.sharedDeletedAt=r.deleted_at;delete s.localDeletedAt;delete s.sharedDraft;deleted++;
    // Keep its last local status, package counts and document/visit history.
    metadata(s,r);
-  }else if(isDirty&&sameRevision){
-   // The outgoing patch has not been acknowledged. Keep the local edit and
-   // baseline intact so a network failure can be retried without losing it.
-   metadata(s,r);
   }else{
-   if(isDirty&&sharedStatus(s.status)!==r.status)remember(s,provenance(s,r,'server_changed'),conflicts);
-   s.status=localStatus(r.status,s.status);metadata(s,r);
+   if(s.localDeletedAt&&!sameRevision&&baseline(s)&&writes===2){
+    remember(s,provenance(s,r,'server_changed_before_delete'),conflicts);delete s.localDeletedAt;
+   }
+   if(!sameRevision){
+    if((isDirty&&sharedStatus(s.status)!==r.status)||(draftChanged&&writes===2&&baseline(s)&&s.sharedDetails&&!sameFields(s.sharedDetails,r)))
+     remember(s,provenance(s,r,'server_changed'),conflicts);
+    if(!(draftChanged&&writes!==2)){
+     const prev=s.sharedDetails;
+     if(prev&&r.location!==prev.location){s.location=r.location;if(UUID.test(r.id))s.company=r.location.trim().slice(0,200);}
+     if(prev&&r.description!==prev.description)s.goods=r.description;
+     if(draftChanged&&prev&&writes===2){
+      // Leave an offline local edit intact unless we have a genuine remote
+      // content conflict; a server status-only change must not discard it.
+      if(!sameFields(prev,r))delete s.sharedDraft;
+     }
+    }
+    const previousStatus=sharedStatus(s.status);
+    s.status=localStatus(r.status,s.status);
+    if(r.status===SHARED[1]&&r.picked_at&&(previousStatus!==r.status||!s.pickedAt||s.sharedOrigin==='web'))s.pickedAt=r.picked_at;
+    if(previousStatus===SHARED[1]&&r.status!==SHARED[1]&&s.pickedAt){
+     s.previousPickedAt=s.pickedAt;delete s.pickedAt;
+    }
+   }
+   if(r.status===SHARED[1]&&sharedStatus(s.status)===SHARED[1]&&r.picked_at&&!s.pickedAt)s.pickedAt=r.picked_at;
+   if(s.sharedDraft&&sameFields(editFields(s),r))delete s.sharedDraft;
+   metadata(s,r);
   }
   indexed.shared.set(identity(r.id),s);
   if(JSON.stringify(s)!==before)updated++;
@@ -144,9 +179,11 @@ function merge(log,items){
  return {log:next,changed:JSON.stringify(next)!==JSON.stringify(original),conflicts,patches:pending,imported,updated,deleted,ignoredStale};
 }
 function imports(log){
- return local(log).shipments.filter(s=>!removed(s)&&!s.id.startsWith('cargo_web_')&&s.sharedOrigin!=='web'&&!UUID.test(s.sharedId||'')).map(s=>({
-  id:s.id,company:text(s.company,200,true),goods:text(s.goods,2000),location:text(s.location,500),status:s.status
+ return local(log).shipments.filter(s=>!removed(s)&&!s.localDeletedAt&&!s.id.startsWith('cargo_web_')&&s.sharedOrigin!=='web'&&!UUID.test(s.sharedId||'')).map(s=>({
+  id:s.id,company:text(s.company,200,true),goods:text(s.goods,2000),location:text(s.location,500),status:s.status,
+  ...(stamp(s.createdAt)?{createdAt:new Date(s.createdAt).toISOString()}:{}),
+  ...(sharedStatus(s.status)===SHARED[1]&&stamp(s.pickedAt)?{pickedAt:new Date(s.pickedAt).toISOString()}:{}),
  }));
 }
-return {plan,merge,imports,localId,sharedStatus,localStatus};
+return {plan,merge,imports,editFields,localId,sharedStatus,localStatus};
 });

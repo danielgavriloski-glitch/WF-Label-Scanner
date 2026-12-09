@@ -1,3 +1,4 @@
+import {drainGoodsPush,pushConfigured} from './goods-push.ts';
 import {handleApi,type Env} from './api.ts';
 const BROWSER_HEADERS={
  'X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer',
@@ -26,10 +27,18 @@ by('allow').onclick=async()=>{const button=by('allow');button.disabled=true;
  catch{button.disabled=false;msg('Не успеа поврзувањето. Пробај повторно.');}};
 void show();`;
 type DeploymentEnv=Env & {ASSETS:{fetch(r:Request):Promise<Response>}};
+type Execution={waitUntil(p:Promise<unknown>):void};
+const drain=(e:DeploymentEnv)=>drainGoodsPush(e).catch(()=>{console.warn('WFAG goods push dispatch failed.');});
 export default {
- async fetch(r:Request,e:DeploymentEnv){
+ async scheduled(_event:unknown,e:DeploymentEnv,ctx:Execution){ctx.waitUntil(drain(e));},
+ async fetch(r:Request,e:DeploymentEnv,ctx?:Execution){
   const u=new URL(r.url);
-  if(u.pathname.startsWith('/api/'))return handleApi(r,e);
+  if(u.pathname.startsWith('/api/')){
+   const out=await handleApi(r,e);
+   if(out.ok&&ctx&&pushConfigured(e)&&['POST','PATCH','DELETE','PUT'].includes(r.method)
+    && /^\/api\/(device\/)?pickups(?:\/|$)/.test(u.pathname))ctx.waitUntil(drain(e));
+   return out;
+  }
   if(r.method!=='GET'&&r.method!=='HEAD')return new Response(null,{status:405});
   if(u.pathname==='/aktiviraj'||u.pathname==='/aktiviraj.js'){
    const js=u.pathname.endsWith('.js');

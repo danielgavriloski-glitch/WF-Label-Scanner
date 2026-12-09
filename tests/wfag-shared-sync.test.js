@@ -217,3 +217,52 @@ test('failed goods pagination never applies a partial remote list to local state
  await assert.rejects(h.context.WFShared.syncCargo(),/Synthetic next-page failure/);h.clean();
  assert.equal(JSON.stringify(h.context.state),before);assert.equal(h.saved.length,0);
 });
+
+test('new worker receives Android edits, original timestamps, local delete and web pickup without losing private attachments',async()=>{
+ const id='cargo_existing',idNew='cargo_added_while_offline',idWeb='3dde8bfc-709b-4b45-9801-8d049ed72c4e';
+ const server=new Map([[id,row(id)],[idWeb,row(idWeb,{status:PICKED,picked_at:T0})]]);
+ let extended=true;
+ const h=harness({shareCargo:true,shipments:[
+  shipment(id,{location:'Edited locally',goods:'Fixed goods',sharedId:id,sharedUpdatedAt:T1,sharedStatus:PENDING,sharedDraft:true,notes:'Private memo',documents:['keep-local-pdf']}),
+  shipment(idNew,{status:'picked_up',pickedAt:T0,createdAt:T0})
+ ],handler:({path,body})=>{
+  if(path==='/api/device/status')return {...capabilities(),sharedPickupWritesVersion:extended?2:1};
+  if(path==='/api/pickups/import'){
+   for(const item of body.items){
+    assert.ok(!('notes' in item)&&!('documents' in item)&&!('contact' in item));
+    if(item.id===idNew){assert.equal(item.createdAt,T0);assert.equal(item.pickedAt,T0);}
+    if(!server.has(item.id))server.set(item.id,row(item.id,{status:item.status==='picked_up'?PICKED:PENDING,picked_at:item.pickedAt||null}));
+   }
+   return {ok:true,processed:body.items.length};
+  }
+  if(path==='/api/device/pickups'&&!body.id)return {ok:true,items:[...server.values()],nextCursor:null};
+  if(path==='/api/device/pickups'){
+   const current=server.get(body.id);assert.equal(body.updatedAt,current.updated_at);
+   if(body.operation==='edit'){assert.deepEqual(Object.keys(body).sort(),['description','id','location','operation','updatedAt']);Object.assign(current,{location:body.location,description:body.description,updated_at:T2});return {ok:true,updated_at:T2};}
+   if(body.operation==='delete'){assert.equal(current.deleted_at,null);current.deleted_at=current.updated_at=T3;return {ok:true,updated_at:T3,deleted_at:T3};}
+  }
+  throw Error('Unexpected route '+path);
+ }});
+ const find=id=>h.context.state.cargoLog.shipments.find(s=>s.id===id||s.sharedId===id);
+ extended=false;await h.context.WFShared.sync();h.clean();
+ assert.ok(find(id).sharedDraft);assert.equal(server.get(id).location,'Synthetic warehouse');
+ extended=true;await h.context.WFShared.sync();h.clean();
+ assert.equal(server.get(id).location,'Edited locally');assert.equal(find(id).sharedDraft,undefined);
+ assert.equal(find(idWeb).pickedAt,T0);assert.equal(find(id).notes,'Private memo');
+ // A colleague edits published fields without replacing local notes, files or dates.
+ Object.assign(server.get(id),{description:'Edited in web',updated_at:T3});
+ await h.context.WFShared.sync();h.clean();
+ assert.equal(find(id).goods,'Edited in web');assert.equal(find(id).notes,'Private memo');assert.equal(find(id).createdAt,T0);
+ find(id).localDeletedAt=T3;server.get(id).updated_at=T3;
+ await h.context.WFShared.sync();h.clean();
+ assert.equal(find(id).sharedDeletedAt,T3);assert.deepEqual(clone(find(id).documents),['keep-local-pdf']);
+ assert.ok(!h.context.WFCargoShared.imports(h.context.state.cargoLog).some(row=>row.id===id));
+ const repaired=h.calls.filter(x=>x.path==='/api/pickups/import');
+ assert.equal(repaired.length,2,'legacy upload plus one additional date repair; no polling reimports');
+});
+
+test('Android Java bridge forwards the goods capability and exact mutation timestamps',()=>{
+ const source=fs.readFileSync(path.join(assets,'../java/mk/workfashion/personal/MainActivity.java'),'utf8');
+ assert.match(source,/"hoursSnapshotVersion","sharedPickupsVersion","sharedPickupWritesVersion"/);
+ assert.match(source,/new String\[\]\{"picked_at","deleted_at"\}[^\n]*response\.getString\(field\)/);
+});

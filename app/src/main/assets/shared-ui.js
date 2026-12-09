@@ -66,41 +66,51 @@
   for(const update of updates){
    const item=next.cargoLog?.shipments.find(x=>(x.sharedId||x.id)===update.id||x.id===WFCargoShared.localId(update.id));
    if(!item||item.sharedDeletedAt)continue;
-   item.sharedId=update.id;item.sharedStatus=update.status;item.sharedUpdatedAt=update.updatedAt;changed=true;
+   item.sharedId=update.id;
+   if(update.status)item.sharedStatus=update.status;
+   item.sharedUpdatedAt=update.updatedAt;
+   if(update.operation==='edit'&&WFCargoShared.editFields(item).location===update.location&&WFCargoShared.editFields(item).description===update.description)delete item.sharedDraft;
+   if(update.operation==='delete'){item.sharedDeletedAt=update.deletedAt;delete item.localDeletedAt;delete item.sharedDraft;}
+   changed=true;
   }
   if(changed){Core.validate(next);persist(next);state=next;}
  }
- async function syncCargo(){
+ async function syncCargo(writes=1){
   if(typeof WFCargoShared==='undefined')throw Error('Модулот за споделена роба не е вчитан.');
-  const starting=new Map((state.cargoLog?.shipments||[]).map(x=>[x.id,{status:x.status,hasBaseline:!!x.sharedUpdatedAt&&!!x.sharedStatus}]));
-  for(const items of pickupChunks(pickupRows(state)))await request('/api/pickups/import',{items});
+  const starting=new Map((state.cargoLog?.shipments||[]).map(x=>[x.id,{status:x.status,fields:WFCargoShared.editFields(x),hasBaseline:!!x.sharedUpdatedAt&&!!x.sharedStatus}]));
+  const datedImportKey='wfag-shared-pickup-dates-v2',repairDates=writes===2&&localStorage.getItem(datedImportKey)!=='yes';
+  const outgoing=pickupRows(state).filter(x=>writes!==2||repairDates||!starting.get(x.id)?.hasBaseline);
+  for(const items of pickupChunks(outgoing))await request('/api/pickups/import',{items});
+  if(repairDates)localStorage.setItem(datedImportKey,'yes');
   let remote=await remotePickups(),refresh=false;
   const firstEdits=[];
   for(const item of remote){const current=state.cargoLog?.shipments.find(x=>(x.sharedId||x.id)===item.id||x.id===WFCargoShared.localId(item.id)),before=current&&starting.get(current.id);
-   if(before&&!before.hasBaseline&&current.status!==before.status&&!current.sharedUpdatedAt)
+   if(before&&!before.hasBaseline&&!current.sharedUpdatedAt&&(current.status!==before.status||
+     (writes===2&&(current.sharedDraft||current.localDeletedAt)&&WFCargoShared.sharedStatus(before.status)===item.status&&before.fields.location===item.location&&before.fields.description===item.description)))
     firstEdits.push({id:item.id,status:WFCargoShared.sharedStatus(before.status),updatedAt:item.updated_at});
   }
   // An edit while the first import is in flight must not be undone by the
   // unchanged import response. A conflicting remote value is retained as a
   // conflict by the normal reconciliation helper.
   checkpointCargoBaselines(firstEdits);
-  const accepted=[];
-  for(const patch of WFCargoShared.plan(state.cargoLog||{version:1,shipments:[]},remote)){
+  for(const patch of WFCargoShared.plan(state.cargoLog||{version:1,shipments:[]},remote,writes)){
    try{
-    const response=await request('/api/device/pickups',{id:patch.id,status:patch.status,updatedAt:patch.expectedUpdatedAt});
-    const item=remote.find(x=>x.id===patch.id);if(!item||!response.updated_at||response.pickupStatus!==patch.status)throw Error('Не е потврден статусот на робата.');
-    const acknowledgement={...patch,updatedAt:response.updated_at};
+    const {expectedUpdatedAt,...change}=patch;
+    const response=await request('/api/device/pickups',{...change,updatedAt:expectedUpdatedAt});
+    const item=remote.find(x=>x.id===patch.id),status=response.pickupStatus||response.status;
+    if(!item||!response.updated_at||(patch.status&&status!==patch.status))throw Error('Промената на робата не е потврдена.');
+    const acknowledgement={...patch,updatedAt:response.updated_at,deletedAt:response.deleted_at||response.updated_at};
     checkpointCargoBaselines([acknowledgement]);
-    item.status=patch.status;item.updated_at=response.updated_at;accepted.push(acknowledgement);
+    item.updated_at=response.updated_at;
+    if(patch.status){item.status=patch.status;if(response.picked_at)item.picked_at=response.picked_at;}
+    if(patch.operation==='edit'){item.location=patch.location;item.description=patch.description;}
+    if(patch.operation==='delete')item.deleted_at=acknowledgement.deletedAt;
    }catch(err){if(err.status===409||err.status===404)refresh=true;else throw err;}
   }
   if(refresh)remote=await remotePickups();
-  // The user may edit another item while network requests run. Merge into the
-  // latest state, and retain an edit made after an acknowledged status update.
+  // Reconcile into the latest state, not the pre-request snapshot.
   const next=JSON.parse(JSON.stringify(state)),local=next.cargoLog||{version:1,shipments:[]};
-  for(const ack of accepted){const item=local.shipments.find(x=>(x.sharedId||x.id)===ack.id);
-   if(item){item.sharedStatus=ack.status;item.sharedUpdatedAt=ack.updatedAt;}}
-  const result=WFCargoShared.merge(local,remote);
+  const result=WFCargoShared.merge(local,remote,writes);
   if(JSON.stringify(state.cargoLog||{version:1,shipments:[]})!==JSON.stringify(result.log)){
    next.cargoLog=result.log;next.audit=next.audit||[];
    next.audit.push({at:new Date().toISOString(),text:'Синхронизирана роба'+(result.conflicts.length?' · '+result.conflicts.length+' изменети статуси за проверка':'')});
@@ -108,7 +118,7 @@
    Core.validate(next);persist(next);state=next;render();
   }
   if(result.conflicts.length)toast('Статусот на '+result.conflicts.length+' товари е сменет преку веб. Провери ја робата.');
-  if(WFCargoShared.plan(state.cargoLog||{version:1,shipments:[]},remote).length)scheduled=true;
+  if(WFCargoShared.plan(state.cargoLog||{version:1,shipments:[]},remote,writes).length)scheduled=true;
  }
  function hourChunks(transfer){
   const chunks=[];let rows=[],bytes=0;
@@ -146,9 +156,9 @@
   }catch{feedback('Ако не си потврдил, отвори „Поврзи го телефонот“ и стисни „Потврди поврзување“.');}
   finally{checking=false;}
  }
- async function sync(report=false){
+ async function sync(report=false,cargoOnly=false){
   const shareCargo=localStorage.getItem('wfag.share.cargo')==='yes',shareHours=localStorage.getItem('wfag.share.hours')==='yes';
-  const runHours=shareHours&&(report||localStorage.getItem('wfag-shared-stale-block')!=='yes');
+  const runHours=!cargoOnly&&shareHours&&(report||localStorage.getItem('wfag-shared-stale-block')!=='yes');
   if(!linked()||(!runHours&&!shareCargo)){if(report)toast('Вклучи споделување за сметководство или роба.');return;}
   if(working){scheduled=true;return;}
   working=true;
@@ -177,7 +187,7 @@
    if(shareCargo){
     try{
      if(capabilities.sharedPickupsVersion!==1)throw Error('Веб-пристапот треба да ја добие новата верзија пред префрлање на робата.');
-     await syncCargo();localStorage.setItem('wfag-shared-cargo-sync',new Date().toISOString());localStorage.removeItem('wfag-shared-cargo-error');
+     await syncCargo(capabilities.sharedPickupWritesVersion===2?2:1);localStorage.setItem('wfag-shared-cargo-sync',new Date().toISOString());localStorage.removeItem('wfag-shared-cargo-error');
     }catch(err){localStorage.setItem('wfag-shared-cargo-error',err.message);}
    }
    const errors=[];
@@ -194,6 +204,7 @@
  function queue(){clearTimeout(timer);if(linked())timer=setTimeout(()=>void sync(),3500);}
  document.addEventListener('visibilitychange',()=>{if(!document.hidden)queue();});
  window.addEventListener('online',queue);
+ if(typeof setInterval==='function')setInterval(()=>{if(!document.hidden&&!working&&localStorage.getItem('wfag.share.cargo')==='yes')void sync(false,true);},30000);
  setTimeout(queue,1000);
  function show(){
   showModal('Сметководство и роба',`<p>Две одделни веб-апликации. Сметководството ги гледа часовите и извештаите само за читање. Робата има свој пристап и свој код.</p><div id="wfActivation"><button class="btn full" id="wfActivate">Поврзи го телефонот</button><p id="wfActivationMessage" role="status"></p></div><section id="wfRoleAccess"></section>

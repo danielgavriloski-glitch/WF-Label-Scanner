@@ -23,7 +23,7 @@ grep -q WFAG_BACKUP_RESTORE_OK verification/backup-validation.txt
 adb logcat -d > verification/backup-runtime.txt
 
 if [ "${WFAG_SIGNING_READY:-false}" != 'true' ]; then
-  printf '%s\n' 'NOT RUN: actual signed 3.7.7-to-3.7.8 install-over requires the original standalone signing key.' 'Debug native backup tests passed; they do not prove upgrade signature compatibility.' > verification/upgrade-validation.txt
+  printf '%s\n' 'NOT RUN: actual signed 3.7.7-to-3.7.10 install-over requires the original standalone signing key.' 'Debug native backup tests passed; they do not prove upgrade signature compatibility.' > verification/upgrade-validation.txt
   exit 0
 fi
 

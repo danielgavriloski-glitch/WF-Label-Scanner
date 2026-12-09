@@ -79,8 +79,8 @@ android {
 androidComponents {
     onVariants(selector().withBuildType('standalone')) { variant ->
         variant.outputs.each { output ->
-            output.versionCode.set(38)
-            output.versionName.set('3.7.8-standalone')
+            output.versionCode.set(40)
+            output.versionName.set('3.7.10-standalone')
         }
     }
 }
