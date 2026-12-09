@@ -27,6 +27,11 @@ jobs:
           npm run test:push
           node tests/accounting-report.test.mjs
           npm run build
+      - name: Verify bundled Worker with isolated workerd and D1
+        working-directory: wfag-shared
+        run: |
+          npm install --no-save --package-lock=false miniflare@4.20260730.0
+          node tests/worker-runtime.test.mjs
       - name: Test the phone-sized web apps
         working-directory: wfag-shared
         run: |

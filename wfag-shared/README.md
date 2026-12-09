@@ -29,7 +29,11 @@ npm run build
 npx playwright install --with-deps chromium
 node tests/browser-smoke.cjs
 node tests/push-browser.test.mjs
+npm install --no-save --package-lock=false miniflare@4.20260730.0
+node tests/worker-runtime.test.mjs
 ```
+
+The workerd test processes all four notifications using an intercepted push provider, never the live service. The Chromium closed-page test simulates delivery and observes the notification call; neither check replaces a physical-device test.
 
 Run `node scripts/ci/test-current-android.mjs` from repo root. Verify the signed
 candidate with the original release certificate, then test `adb install -r`

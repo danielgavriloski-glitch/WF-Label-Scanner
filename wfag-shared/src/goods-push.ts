@@ -63,12 +63,12 @@ export async function drainGoodsPush(e:Env,send:typeof fetch=fetch,now=Date.now)
      title:'WFAG · Роба',body:messages[d.kind]||messages.edited,tag:'wfag-goods-'+d.event_seq
     })),d.p256dh,d.auth);
     if(!headers.has(url.origin))headers.set(url.origin,vapidHeader(vapid,url.origin,clock));
-    const res=await send(url,{method:'POST',redirect:'error',signal:AbortSignal.timeout(10_000),
+    const res=await send(url,{method:'POST',redirect:'manual',signal:AbortSignal.timeout(10_000),
      headers:{Authorization:await headers.get(url.origin)!, 'Content-Encoding':'aes128gcm',
       'Content-Type':'application/octet-stream',TTL:String(Math.max(1,Math.floor((d.created_ms+ttl*1000-clock)/1000))),
       Urgency:'normal',Topic:'wfag-'+d.event_seq},body});
     stale=res.status===404||res.status===410;
-    terminal=res.ok||stale||(res.status>=400&&res.status<500&&![401,403,408,429].includes(res.status));
+    terminal=res.ok||stale||(res.status>=300&&res.status<400)||(res.status>=400&&res.status<500&&![401,403,408,429].includes(res.status));
     const retry=res.headers.get('retry-after');
     if(retry)retryAfter=/^\d+$/.test(retry)?Number(retry)*1000:Math.max(0,Date.parse(retry)-clock)||0;
     if(res.body)await res.body.cancel();

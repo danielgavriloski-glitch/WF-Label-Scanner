@@ -97,7 +97,7 @@ const sent:string[]=[];
 let allowRetry=false,retryCount=0;
 const provider:typeof fetch=async(input,init)=>{
  assert.equal(String(input),endpoint);
- assert.equal(init?.redirect,'error');
+ assert.equal(init?.redirect,'manual');
  const h=new Headers(init?.headers);
  assert.equal(h.get('content-encoding'),'aes128gcm');
  const [token,key]=h.get('authorization')!.slice(8).split(', k=');
