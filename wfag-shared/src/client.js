@@ -65,6 +65,8 @@ async function enableGoodsNotifications(){
  const permission=await Notification.requestPermission();
  if(permission!=='granted'){msg('Известувањата не се дозволени на телефонот.');return;}
  await navigator.serviceWorker.register('/push-sw.js',{scope:'/'});
+ const registration=await navigator.serviceWorker.ready;
+ if(!registration.pushManager)throw Error('PushManager не е достапен на овој телефон.');
  msg('Дозволата е зачувана. За известувања кога апликацијата е затворена, сè уште треба серверска регистрација.');
 }
 function setupNav(){
