@@ -15,6 +15,7 @@ function appIdentity(role=expectedRole){
 appIdentity();
 const statuses=['За подигање','Подигната','Не треба да се подига'];
 let user=null,viewNumber=0, activeOnly=true;
+let pickupRefreshTimer=null, pickupLastSeen=new Map();
 let installEvent=null,installed=false;
 const standalone=()=>installed||window.matchMedia('(display-mode: standalone)').matches||navigator.standalone===true;
 function refreshInstall(){
@@ -69,6 +70,12 @@ function setupNav(){
 }
 async function pickups(){
  const seq=++viewNumber,list=await api('/pickups');if(seq!==viewNumber)return;
+ // Keep the active goods screen in sync while open; never notify on first load.
+ if(pickupLastSeen.size){
+  const changed=list.filter(x=>pickupLastSeen.has(x.id)&&pickupLastSeen.get(x.id)!==x.updated_at);
+  if(changed.length)msg(changed.length===1?'Робата е изменета: '+changed[0].location:'Има '+changed.length+' промени во робата.');
+ }
+ pickupLastSeen=new Map(list.map(x=>[x.id,x.updated_at]));
  panel('Роба за подигање',`<section class="card"><form id="newPickup"><h2>Додај роба</h2><div class="row">${field('Од каде','loc','required maxlength=500')}${field('Што треба да се подигне','description','required maxlength=2000')}</div><div class="row">${field('Контакт (по избор)','contact','maxlength=200')}${field('Белешка (по избор)','notes','maxlength=4000')}</div><button>Додај на заедничката листа</button></form></section><div class="row"><h2>Сите внесени товари</h2><button class="secondary" id="refresh">Освежи</button><label><span>Приказ</span><select id="pickupFilter"><option value="1" ${activeOnly?'selected':''}>За подигање</option><option value="0" ${!activeOnly?'selected':''}>Подигната роба и историја</option></select></label></div><div id="list"></div>`);
  const draw=()=>{
   const visible=list.filter(x=>activeOnly?x.status===statuses[0]:x.status!==statuses[0]).sort((a,b)=>{const activeA=a.status===statuses[0],activeB=b.status===statuses[0];if(activeA!==activeB)return activeA?-1:1;return Date.parse(b.created_at||b.updated_at)-Date.parse(a.created_at||a.updated_at);});
@@ -251,7 +258,12 @@ async function start(){
   }
   panel('WFAG','<section class="card"><p>'+safe(err.message)+'</p><button id="retry">Пробај повторно</button></section>');onclick('retry',start);return;
  }
- setupNav();if(user.role==='accountant')await hours();else await pickups();
+ setupNav();if(pickupRefreshTimer)clearInterval(pickupRefreshTimer);
+ if(user.role==='accountant')await hours();else {
+  await pickups();
+  // Refresh only while the goods screen is active and visible.
+  pickupRefreshTimer=setInterval(()=>{if(document.visibilityState==='visible'&&main.querySelector('#pickupFilter'))pickups().catch(()=>{});},30000);
+ }
 }
 if(!window.WFAG_RPC)window.addEventListener('hashchange',()=>{if(location.hash.startsWith('#invite='))wrap(start)();});
 wrap(start)();
