@@ -15,7 +15,7 @@ function appIdentity(role=expectedRole){
 appIdentity();
 const statuses=['За подигање','Подигната','Не треба да се подига'];
 let user=null,viewNumber=0, activeOnly=true;
-let pickupRefreshTimer=null, pickupLastSeen=new Map();
+let pickupRefreshTimer=null, pickupLastSeen=new Map(), pickupSnapshotReady=false;
 let installEvent=null,installed=false;
 const standalone=()=>installed||window.matchMedia('(display-mode: standalone)').matches||navigator.standalone===true;
 function refreshInstall(){
@@ -71,13 +71,14 @@ function setupNav(){
 async function pickups(){
  const seq=++viewNumber,list=await api('/pickups');if(seq!==viewNumber)return;
  // Keep the active goods screen in sync while open; never notify on first load.
- if(pickupLastSeen.size){
+ if(pickupSnapshotReady){
   const changed=list.filter(x=>pickupLastSeen.get(x.id)!==x.updated_at);
   const removed=[...pickupLastSeen.keys()].filter(id=>!list.some(x=>x.id===id));
   const count=changed.length+removed.length;
   if(count)msg(count===1?(removed.length?'Роба е отстранета од листата.':changed[0].status===statuses[1]?'Робата е подигната: '+changed[0].location:'Нова или изменета роба: '+changed[0].location):'Има '+count+' промени во робата.');
  }
  pickupLastSeen=new Map(list.map(x=>[x.id,x.updated_at]));
+ pickupSnapshotReady=true;
  panel('Роба за подигање',`<section class="card"><form id="newPickup"><h2>Додај роба</h2><div class="row">${field('Од каде','loc','required maxlength=500')}${field('Што треба да се подигне','description','required maxlength=2000')}</div><div class="row">${field('Контакт (по избор)','contact','maxlength=200')}${field('Белешка (по избор)','notes','maxlength=4000')}</div><button>Додај на заедничката листа</button></form></section><div class="row"><h2>Сите внесени товари</h2><button class="secondary" id="refresh">Освежи</button><label><span>Приказ</span><select id="pickupFilter"><option value="1" ${activeOnly?'selected':''}>За подигање</option><option value="0" ${!activeOnly?'selected':''}>Подигната роба и историја</option></select></label></div><div id="list"></div>`);
  const draw=()=>{
   const visible=list.filter(x=>activeOnly?x.status===statuses[0]:x.status!==statuses[0]).sort((a,b)=>{const activeA=a.status===statuses[0],activeB=b.status===statuses[0];if(activeA!==activeB)return activeA?-1:1;return Date.parse(b.created_at||b.updated_at)-Date.parse(a.created_at||a.updated_at);});
