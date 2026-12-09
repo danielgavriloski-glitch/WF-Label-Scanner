@@ -268,6 +268,16 @@ async function start(){
   pickupRefreshTimer=setInterval(()=>{if(document.visibilityState==='visible'&&main.querySelector('#pickupFilter')&&!main.querySelector('input:focus,textarea:focus,select:focus,button:focus'))pickups().catch(()=>{});},30000);
  }
 }
+// Refresh promptly when returning to the goods app, without interrupting edits.
+let pickupResumePending=false;
+function refreshGoodsOnResume(){
+ if(pickupResumePending||document.visibilityState!=='visible'||!main.querySelector('#pickupFilter'))return;
+ if(main.querySelector('input:focus,textarea:focus,select:focus,button:focus'))return;
+ pickupResumePending=true;
+ pickups().catch(()=>{}).finally(()=>{pickupResumePending=false;});
+}
+document.addEventListener('visibilitychange',refreshGoodsOnResume);
+window.addEventListener('focus',refreshGoodsOnResume);
 if(!window.WFAG_RPC)window.addEventListener('hashchange',()=>{if(location.hash.startsWith('#invite='))wrap(start)();});
 wrap(start)();
 if(!window.WFAG_RPC&&'serviceWorker'in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});
