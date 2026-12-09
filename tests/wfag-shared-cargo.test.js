@@ -80,7 +80,7 @@ check('imports are a strict native-only whitelist with no notes, contacts, docum
  const result=shared.merge(own,[remote()]).log;
  result.shipments.push(shipment({id:'cargo_deleted',deletedAt:t2}));
  result.shipments.push(shipment({id:'cargo_removed',sharedDeletedAt:t2}));
- assert.deepEqual(shared.imports(result),[{id:'cargo_local_1',company:'Моја фирма',goods:'Моја роба',location:'Мој магацин',status:'pending'}]);
+ assert.deepEqual(shared.imports(result),[{id:'cargo_local_1',company:'Моја фирма',goods:'Моја роба',location:'Мој магацин',status:'pending',createdAt:t0}]);
 });
 check('long web location and full notes/contact are retained without invalid native company length',()=>{
  const row=remote({location:'А'.repeat(500),notes:'Б'.repeat(4000),contact:'В'.repeat(200)}),result=shared.merge(cargo.fresh(),[row]),s=result.log.shipments[0];

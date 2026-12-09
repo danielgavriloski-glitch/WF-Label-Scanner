@@ -23,8 +23,8 @@ def run(tool, *args):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("apk", type=Path)
-    parser.add_argument("--version-code", default="38")
-    parser.add_argument("--version-name", default="3.7.8-standalone")
+    parser.add_argument("--version-code", default="40")
+    parser.add_argument("--version-name", default="3.7.10-standalone")
     parser.add_argument("--sha256")
     parser.add_argument("--unsigned", action="store_true")
     parser.add_argument("--instrumentation", action="store_true")

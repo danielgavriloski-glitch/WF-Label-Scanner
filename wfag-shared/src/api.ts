@@ -1,8 +1,10 @@
+import {pushVapid,removeSubscription,saveSubscription,validateSubscription,type PushEnv} from './goods-push.ts';
+import {pushEndpoint} from './push-crypto.ts';
 import {monthWindow,dueNow} from './reports.ts';
 import { can, PICKUP_STATUSES, type Role } from './domain.ts';
 
 interface Sql { bind(...args: unknown[]): Sql; run(): Promise<{meta: {changes: number}}>; first<T>(): Promise<T|null>; all<T>(): Promise<{results:T[]}> }
-export interface Env { DB: {prepare(s:string): Sql; batch(s:Sql[]): Promise<unknown[]>}; WFAG_OWNER_EMAIL: string; WFAG_OWNER_KEY_SHA256?: string }
+export interface Env extends PushEnv { DB: {prepare(s:string): Sql; batch(s:Sql[]): Promise<unknown[]>}; WFAG_OWNER_EMAIL: string; WFAG_OWNER_KEY_SHA256?: string }
 type Actor = {id:string;email:string;role:Role};
 type Payload = Record<string,unknown>;
 const headers = {'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'};
@@ -78,11 +80,29 @@ const randomToken=()=>Array.from(crypto.getRandomValues(new Uint8Array(32)),x=>x
 const digest=async (token:string)=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(token))),b=>b.toString(16).padStart(2,'0')).join('');
 const event=(e:Env,kind:string,id:string,actorId:string,detail:unknown,t=now())=>sql(e,'INSERT INTO events(kind,subject,actor,detail,at) VALUES(?,?,?,?,?)',kind,id,actorId,JSON.stringify(detail),t);
 const legacyMap:Record<string,string>={pending:PICKUP_STATUSES[0],partial:PICKUP_STATUSES[0],picked_up:PICKUP_STATUSES[1],delivered:PICKUP_STATUSES[1],cancelled:PICKUP_STATUSES[2]};
+const canonicalInstant=(value:unknown)=>{
+ if(typeof value!=='string'||!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value))return null;
+ const d=new Date(value);return Number.isFinite(+d)&&d.toISOString()===value?value:null;
+};
+const sourceInstant=(value:unknown)=>{
+ const instant=canonicalInstant(value);
+ return instant&&Date.parse(instant)>=Date.UTC(2000,0,1)&&Date.parse(instant)<=Date.now()?instant:null;
+};
+const pickedAtSql=`CASE WHEN p.status='Подигната' THEN (SELECT
+ CASE WHEN ev.kind='pickup_status' THEN COALESCE(json_extract(ev.detail,'$.pickedAt'),ev.at)
+ ELSE json_extract(ev.detail,'$.pickedAt') END
+ FROM events ev WHERE ev.subject=p.id AND
+ ((ev.kind='pickup_status' AND json_extract(ev.detail,'$.new')='Подигната')
+ OR (ev.kind IN ('pickup_imported','pickup_dates_restored') AND json_extract(ev.detail,'$.pickedAt') IS NOT NULL))
+ ORDER BY (ev.kind='pickup_status') DESC,ev.seq DESC LIMIT 1) END AS picked_at`;
+const pickupFields=(p:Payload)=>[text(p.location,500,true),text(p.description,2000,true),text(p.contact,200),text(p.notes,4000)];
 function legacyPickup(input:unknown){
  if(typeof input!=='object'||input===null)throw new HttpError(400,'Невалиден товар.');
  const p=input as Payload,id=text(p.id,100,true),company=text(p.company,200,true),type=text(p.status,30,true);
  if(!/^cargo_[a-z0-9_]+$/.test(id)||!Object.hasOwn(legacyMap,type))throw new HttpError(400,'Невалиден товар.');
- return {id,location:text(p.location,500)||company,description:text(p.goods,2000)||company,status:legacyMap[type],company};
+ const createdAt=sourceInstant(p.createdAt),pickedAt=legacyMap[type]===PICKUP_STATUSES[1]?sourceInstant(p.pickedAt):null;
+ return {id,location:text(p.location,500)||company,description:text(p.goods,2000)||company,status:legacyMap[type],company,
+  createdAt,pickedAt:pickedAt&&(!createdAt||pickedAt>=createdAt)?pickedAt:null};
 }
 const object=(input:unknown):Payload=>{
  if(typeof input!=='object'||input===null||Array.isArray(input))throw new HttpError(400,'Невалиден запис.');
@@ -259,7 +279,7 @@ export async function handleApi(r:Request,e:Env):Promise<Response>{
   }else a=await actor(r,e);
   const allow=(perm:Parameters<typeof can>[1])=>{if(!can(a.role,perm))throw new HttpError(403,'Немаш пристап до овој дел.');};
   const owner=()=>{if(a.role!=='owner')throw new HttpError(403,'Само сопственикот има пристап.');};
-  if(p==='/api/device/status'&&m==='GET'){owner();return json({ok:true,hoursSnapshotVersion:2,sharedPickupsVersion:1});}
+  if(p==='/api/device/status'&&m==='GET'){owner();return json({ok:true,hoursSnapshotVersion:2,sharedPickupsVersion:1,sharedPickupWritesVersion:2});}
   if(p==='/api/device/activate'&&m==='POST'){
    owner();const b=await data(r,4096),proof=text(b.proof,64,true);
    if(!/^[a-f0-9]{64}$/.test(proof))throw new HttpError(400,'Неважечко барање за поврзување.');
@@ -272,6 +292,26 @@ export async function handleApi(r:Request,e:Env):Promise<Response>{
    return json({token},201);
   }
   if(p==='/api/device'&&m==='DELETE'){owner();await data(r);await sql(e,'DELETE FROM devices').run();return json({ok:true});}
+  if(p==='/api/goods-push/key'&&m==='GET'){
+   allow('pickup:read');const vapid=await pushVapid(e);
+   return json({publicKey:vapid?.publicKey||null});
+  }
+  if(p==='/api/goods-push/subscription'&&(m==='PUT'||m==='DELETE')){
+   allow('pickup:read');const token=sessionToken(r);
+   if(!token)throw new HttpError(401,'Најави се за известувања.');
+   const b=await data(r,4000),sessionDigest=await digest(token);
+   if(m==='DELETE'){
+    let endpoint:string;
+    try{endpoint=pushEndpoint(b.endpoint).href;}catch{throw new HttpError(400,'Невалидна регистрација за известувања.');}
+    await removeSubscription(e,sessionDigest,endpoint);return json({ok:true});
+   }
+   const vapid=await pushVapid(e);
+   if(!vapid)throw new HttpError(503,'Известувањата не се вклучени на серверот.');
+   let subscription:Awaited<ReturnType<typeof validateSubscription>>;
+   try{subscription=await validateSubscription(b);}catch{throw new HttpError(400,'Невалидна регистрација за известувања.');}
+   if(!await saveSubscription(e,sessionDigest,subscription))throw new HttpError(409,'Не може да се зачува регистрацијата за известувања.');
+   return json({ok:true});
+  }
   if(p==='/api/me'&&m==='GET'){
    const result={role:a.role,email:a.email},token=sessionToken(r),wanted=appRole(r);
    if(a.role!=='owner'&&token){
@@ -319,19 +359,19 @@ export async function handleApi(r:Request,e:Env):Promise<Response>{
    return json({link:u.origin+'/#invite='+token},201);
   }
   if(p==='/api/pickups'&&m==='GET'){
-   allow('pickup:read');return json((await sql(e,'SELECT id,location,description,contact,notes,status,created_by,created_at,updated_at FROM pickups WHERE deleted_at IS NULL ORDER BY updated_at DESC').all()).results);
+   allow('pickup:read');return json((await sql(e,`SELECT p.id,p.location,p.description,p.contact,p.notes,p.status,p.created_by,p.created_at,p.updated_at,${pickedAtSql} FROM pickups p WHERE p.deleted_at IS NULL ORDER BY p.created_at DESC,p.id DESC`).all()).results);
   }
   if(p==='/api/device/pickups'&&m==='GET'){
    if(!device)throw new HttpError(403,'Поврзи го сопственичкиот телефон.');
    const after=text(u.searchParams.get('after')??'',100);
    if(after&&!/^[a-z0-9_-]{1,100}$/.test(after))throw new HttpError(400,'Невалидна страница на роба.');
-   const found=(await sql(e,'SELECT id,location,description,contact,notes,status,created_by,created_at,updated_at,deleted_at FROM pickups WHERE id>? ORDER BY id LIMIT 101',after).all<{id:string}>()).results;
+   const found=(await sql(e,`SELECT p.id,p.location,p.description,p.contact,p.notes,p.status,p.created_by,p.created_at,p.updated_at,p.deleted_at,${pickedAtSql} FROM pickups p WHERE p.id>? ORDER BY p.id LIMIT 101`,after).all<{id:string}>()).results;
    const items=found.slice(0,100);
    return json({items,nextCursor:found.length>100?items[items.length-1].id:null});
   }
   if(p==='/api/pickups'&&m==='POST'){
    allow('pickup:create');const b=await data(r),id=crypto.randomUUID(),t=now();
-   await e.DB.batch([sql(e,'INSERT INTO pickups VALUES(?,?,?,?,?,?,?,?,?,NULL)',id,text(b.location,500,true),text(b.description,2000,true),text(b.contact,200),text(b.notes,4000),PICKUP_STATUSES[0],a.email,t,t),event(e,'pickup_created',id,a.email,{},t)]);
+   await e.DB.batch([sql(e,'INSERT INTO pickups VALUES(?,?,?,?,?,?,?,?,?,NULL)',id,...pickupFields(b),PICKUP_STATUSES[0],a.email,t,t),event(e,'pickup_created',id,a.email,{},t)]);
    return json({id},201);
   }
   if(p==='/api/pickups/import'&&m==='POST'){
@@ -339,40 +379,60 @@ export async function handleApi(r:Request,e:Env):Promise<Response>{
    if(!Array.isArray(b.items)||b.items.length>40)throw new HttpError(400,'Дозволени се до 40 товари во еден пакет.');
    const all=b.items.map(legacyPickup),t=now();
    if(all.length) await e.DB.batch(all.flatMap(x=>[
-    sql(e,"INSERT OR IGNORE INTO pickups VALUES(?,?,?,?,?,?,?,?,?,NULL)",x.id,x.location,x.description,'','',x.status,a.email,t,t),
-    sql(e,"INSERT INTO events(kind,subject,actor,detail,at) SELECT 'pickup_imported',?,?,?,? WHERE changes()=1",x.id,a.email,JSON.stringify({company:x.company}),t),
+    sql(e,"INSERT OR IGNORE INTO pickups VALUES(?,?,?,?,?,?,?,?,?,NULL)",x.id,x.location,x.description,'','',x.status,a.email,x.createdAt||t,t),
+    sql(e,"INSERT INTO events(kind,subject,actor,detail,at) SELECT 'pickup_imported',?,?,?,? WHERE changes()=1",x.id,a.email,JSON.stringify({company:x.company,createdAt:x.createdAt,pickedAt:x.pickedAt}),t),
+    // Only repair dates for live records provably stamped by the legacy import.
+    // No overwrite of web edits, status, revision, or tombstones.
+    ...(x.createdAt?[sql(e,`UPDATE pickups SET created_at=? WHERE id=? AND deleted_at IS NULL AND created_at>?
+      AND EXISTS (SELECT 1 FROM events WHERE subject=pickups.id AND kind='pickup_imported'
+       AND at=pickups.created_at AND json_extract(detail,'$.createdAt') IS NULL)
+      AND NOT EXISTS (SELECT 1 FROM events WHERE subject=pickups.id AND kind='pickup_dates_restored')`,
+      x.createdAt,x.id,x.createdAt),
+     sql(e,`INSERT INTO events(kind,subject,actor,detail,at)
+      SELECT 'pickup_dates_restored',id,?,json_object('pickedAt',CASE WHEN status='Подигната' THEN ? ELSE NULL END),?
+      FROM pickups WHERE id=? AND changes()=1`,a.email,x.pickedAt,t,x.id)]:[]),
    ]));
    return json({processed:all.length});
   }
   const change=p.match(/^\/api\/pickups\/([a-z0-9_-]{1,100})$/);
   const deviceChange=p==='/api/device/pickups'&&m==='POST';
-  if((change&&m==='PATCH')||deviceChange){
+  if((change&&(m==='PATCH'||m==='DELETE'))||deviceChange){
    if(deviceChange&&!device)throw new HttpError(403,'Поврзи го сопственичкиот телефон.');
-   allow('pickup:status');const b=await data(r,4096,device),id=deviceChange?text(b.id,100,true):change![1],s=status(b.status),before=text(b.updatedAt,30,true);
+   const b=await data(r,40_000,device),id=deviceChange?text(b.id,100,true):change![1];
    if(!/^[a-z0-9_-]{1,100}$/.test(id))throw new HttpError(400,'Невалиден товар.');
-   const revision=Date.parse(before);
-   if(!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(before)||!Number.isFinite(revision))throw new HttpError(400,'Невалидна верзија на товарот.');
-   // Time is also the optimistic concurrency token. A successful switch must
-   // advance it even if the preceding write happened in the same millisecond.
-   const t=new Date(Math.max(Date.now(),revision+1)).toISOString();
-   const [,update]=await e.DB.batch([
-    sql(e,"INSERT INTO events(kind,subject,actor,detail,at) SELECT 'pickup_status',id,?,json_object('old',status,'new',?),? FROM pickups WHERE id=? AND deleted_at IS NULL AND updated_at=? AND status<>?",a.email,s,t,id,before,s),
-    sql(e,'UPDATE pickups SET status=?,updated_at=? WHERE id=? AND deleted_at IS NULL AND updated_at=? AND status<>?',s,t,id,before,s),
-   ]);
-   if((update as {meta?:{changes?:number}})?.meta?.changes===1)return json({status:s,updated_at:t});
-   const latest=await sql(e,'SELECT status,updated_at FROM pickups WHERE id=? AND deleted_at IS NULL',id).first<{status:string;updated_at:string}>();
-   if(!latest)throw new HttpError(404,'Товарот не постои.');
-   if(latest.updated_at!==before||latest.status!==s)throw new HttpError(409,'Во меѓувреме статусот е изменет. Освежи ја листата.');
-   return json(latest);
-  }
-  if(change&&m==='DELETE'){
-   allow('pickup:delete');await data(r);const id=change[1];
-   const before=await sql(e,'SELECT updated_at,deleted_at FROM pickups WHERE id=?',id).first<{updated_at:string;deleted_at:string|null}>();
-   if(!before||before.deleted_at)return json({ok:true});
-   const t=new Date(Math.max(Date.now(),Date.parse(before.updated_at)+1)).toISOString();
-   const [deleted]=await e.DB.batch([sql(e,'UPDATE pickups SET deleted_at=?,updated_at=? WHERE id=? AND deleted_at IS NULL AND updated_at=?',t,t,id,before.updated_at),sql(e,"INSERT INTO events(kind,subject,actor,detail,at) SELECT 'pickup_deleted',?,?,'{}',? WHERE changes()=1",id,a.email,t)]);
-   if((deleted as {meta?:{changes?:number}})?.meta?.changes!==1&&await sql(e,'SELECT id FROM pickups WHERE id=? AND deleted_at IS NULL',id).first())throw new HttpError(409,'Товарот е изменет во меѓувреме. Освежи ја листата пред бришење.');
-   return json({ok:true});
+   const operation=m==='DELETE'?'delete':b.operation??'status';
+   if(operation!=='status'&&operation!=='edit'&&operation!=='delete')throw new HttpError(400,'Невалидна промена.');
+   allow(operation==='delete'?'pickup:delete':'pickup:status');
+   const current=await sql(e,'SELECT status,location,description,contact,notes,created_at,updated_at,deleted_at FROM pickups WHERE id=?',id)
+    .first<{status:string;location:string;description:string;contact:string;notes:string;created_at:string;updated_at:string;deleted_at:string|null}>();
+   if(!current||current.deleted_at){
+    if(operation==='delete')return json({ok:true,updated_at:current?.updated_at??null,deleted_at:current?.deleted_at??null});
+    throw new HttpError(404,'Товарот не постои.');
+   }
+   const before=canonicalInstant(b.updatedAt??(operation==='delete'&&!deviceChange?current.updated_at:null));
+   if(!before)throw new HttpError(400,'Невалидна верзија на товарот.');
+   if(current.updated_at!==before)throw new HttpError(409,'Товарот е изменет во меѓувреме. Освежи ја листата.');
+   const t=new Date(Math.max(Date.now(),Date.parse(before)+1)).toISOString();
+   let update:Sql,kind:string,detail:Payload={},nextStatus=current.status;
+   if(operation==='status'){
+    nextStatus=status(b.status);
+    if(current.status===nextStatus)return json({status:current.status,updated_at:before});
+    const supplied=deviceChange&&nextStatus===PICKUP_STATUSES[1]?sourceInstant(b.pickedAt):null;
+    kind='pickup_status';
+    detail={old:current.status,new:nextStatus,pickedAt:supplied&&supplied>=current.created_at?supplied:null};
+    update=sql(e,'UPDATE pickups SET status=?,updated_at=? WHERE id=? AND deleted_at IS NULL AND updated_at=?',nextStatus,t,id,before);
+   }else if(operation==='edit'){
+    const values=pickupFields(deviceChange?{...b,contact:current.contact,notes:current.notes}:b);
+    if(values.every((value,i)=>value===[current.location,current.description,current.contact,current.notes][i]))return json({status:current.status,updated_at:before});
+    kind='pickup_edited';
+    update=sql(e,'UPDATE pickups SET location=?,description=?,contact=?,notes=?,updated_at=? WHERE id=? AND deleted_at IS NULL AND updated_at=?',...values,t,id,before);
+   }else{
+    kind='pickup_deleted';
+    update=sql(e,'UPDATE pickups SET deleted_at=?,updated_at=? WHERE id=? AND deleted_at IS NULL AND updated_at=?',t,t,id,before);
+   }
+   const [result]=await e.DB.batch([update,sql(e,'INSERT INTO events(kind,subject,actor,detail,at) SELECT ?,?,?,?,? WHERE changes()=1',kind,id,a.email,JSON.stringify(detail),t)]);
+   if((result as {meta?:{changes?:number}})?.meta?.changes!==1)throw new HttpError(409,'Товарот е изменет во меѓувреме. Освежи ја листата.');
+   return json({ok:true,status:nextStatus,updated_at:t,...(operation==='delete'?{deleted_at:t}:operation==='status'?{picked_at:nextStatus===PICKUP_STATUSES[1]?(detail.pickedAt??t):null}:{})});
   }
   if(p==='/api/events'&&m==='GET'){owner();const events=await sql(e,'SELECT * FROM events ORDER BY seq DESC LIMIT 150').all();return json(events.results);}
   if(p==='/api/hours/meta'&&m==='GET'){

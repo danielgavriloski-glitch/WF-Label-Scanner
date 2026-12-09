@@ -33,7 +33,7 @@ function pickup(log,shipmentId,count){
  s.pickedPackages+=count;s.status=s.pickedPackages===s.packages?'picked_up':'partial';s.updatedAt=new Date().toISOString();
  validate(next);return next;
 }
-function due(log,today){return validate(log).shipments.filter(s=>!s.sharedDeletedAt&&['pending','partial'].includes(s.status)&&(!s.dueDate||s.dueDate<=today)).sort((a,b)=>(a.dueDate||'').localeCompare(b.dueDate||''));}
+function due(log,today){return validate(log).shipments.filter(s=>!s.sharedDeletedAt&&!s.localDeletedAt&&['pending','partial'].includes(s.status)&&(!s.dueDate||s.dueDate<=today)).sort((a,b)=>(a.dueDate||'').localeCompare(b.dueDate||''));}
 // 3.6.1 kept pickup history in pickupLog; the new UI reads cargoLog.
 function restoreLegacyPickups(state){
  if(state.pickupLog===undefined)return state;

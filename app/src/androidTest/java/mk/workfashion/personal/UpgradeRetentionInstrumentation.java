@@ -11,9 +11,10 @@ import java.nio.file.Files;
 import java.util.Arrays;
 import org.json.JSONObject;
 
-/** Same-signer harness for an actual 3.7.7 -> 3.7.8 install -r in a CI emulator. */
+/** Same-signer harness for an actual standalone install -r in a CI emulator. */
 public class UpgradeRetentionInstrumentation extends Instrumentation {
     private String phase;
+    private int baselineCode;
     private static final String STATE = "{\"appId\":\"workfashion-personal-time\",\"schemaVersion\":1,\"settings\":{\"name\":\"SYNTHETIC_UPGRADE\",\"company\":\"CI ONLY\",\"trackStart\":\"2026-11-01\",\"start\":\"08:00\",\"end\":\"16:00\",\"workdays\":[1,2,3,4,5],\"dayMinutes\":480,\"weekMinutes\":2400,\"breaksIncluded\":true},\"budgets\":{},\"records\":{\"2026-11-18\":{\"type\":\"work\",\"start\":\"09:30\",\"end\":\"18:00\",\"overnight\":false,\"pause\":30,\"pausePaid\":false,\"note\":\"Synthetic manual hours must survive upgrade\"}},\"trips\":[],\"audit\":[],\"lastBackupAt\":null}";
     private static final byte[] ATTACHMENT = "Synthetic attachment: no real records".getBytes(StandardCharsets.UTF_8);
     private static final String DOCUMENT = "documents/0123456789abcdef0123456789abcdef.txt";
@@ -22,6 +23,7 @@ public class UpgradeRetentionInstrumentation extends Instrumentation {
     @Override public void onCreate(Bundle arguments) {
         super.onCreate(arguments);
         phase = arguments == null ? "" : arguments.getString("phase", "");
+        baselineCode = arguments == null ? 37 : Integer.parseInt(arguments.getString("baselineCode", "37"));
         start();
     }
 
@@ -31,12 +33,19 @@ public class UpgradeRetentionInstrumentation extends Instrumentation {
 
     private File file(String path) { return new File(getTargetContext().getFilesDir(), path); }
 
+    private byte[] stateBytes() throws Exception {
+        JSONObject data = new JSONObject(STATE);
+        String cargo = "{\"version\":1,\"shipments\":[{\"id\":\"cargo_old_open\",\"company\":\"Стара пробна роба\",\"goods\":\"Материјал\",\"location\":\"Магацин\",\"notes\":\"\",\"createdAt\":\"2026-11-01T10:00:00.000Z\",\"updatedAt\":\"2026-11-01T10:00:00.000Z\",\"status\":\"pending\",\"dueDate\":\"\",\"packages\":2,\"pickedPackages\":0,\"weightKg\":null,\"warehouseId\":\"\",\"visitIds\":[],\"documents\":[]},{\"id\":\"cargo_old_picked\",\"company\":\"Подигната пробна роба\",\"goods\":\"Материјал\",\"location\":\"Магацин\",\"notes\":\"\",\"createdAt\":\"2026-11-01T10:00:00.000Z\",\"updatedAt\":\"2026-11-02T10:00:00.000Z\",\"pickedAt\":\"2026-11-02T10:00:00.000Z\",\"status\":\"picked_up\",\"dueDate\":\"\",\"packages\":2,\"pickedPackages\":2,\"weightKg\":null,\"warehouseId\":\"\",\"visitIds\":[],\"documents\":[\"0123456789abcdef0123456789abcdef.txt\"]}]}";
+        data.put("cargoLog", new JSONObject(cargo));
+        return data.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
     private void seed() throws Exception {
         Context context = getTargetContext();
         check("mk.workfashion.personal.standalone".equals(context.getPackageName()), "Wrong target package");
-        check(context.getPackageManager().getPackageInfo(context.getPackageName(), 0).versionCode == 37, "Seed must run on the exact old version");
-        Files.write(file("workfashion-state.json").toPath(), STATE.getBytes(StandardCharsets.UTF_8));
-        Files.write(file("before-restore.json").toPath(), STATE.getBytes(StandardCharsets.UTF_8));
+        check(context.getPackageManager().getPackageInfo(context.getPackageName(), 0).versionCode == baselineCode, "Seed must run on the exact old version");
+        Files.write(file("workfashion-state.json").toPath(), stateBytes());
+        Files.write(file("before-restore.json").toPath(), stateBytes());
         File documents = file("documents");
         check(documents.isDirectory() || documents.mkdirs(), "Could not create synthetic document folder");
         Files.write(file(DOCUMENT).toPath(), ATTACHMENT);
@@ -50,8 +59,8 @@ public class UpgradeRetentionInstrumentation extends Instrumentation {
 
     private void verify() throws Exception {
         Context context = getTargetContext();
-        check(context.getPackageManager().getPackageInfo(context.getPackageName(), 0).versionCode == 38, "Updated version is not 38");
-        byte[] expected = STATE.getBytes(StandardCharsets.UTF_8);
+        check(context.getPackageManager().getPackageInfo(context.getPackageName(), 0).versionCode == 40, "Updated version is not 40");
+        byte[] expected = stateBytes();
         check(Arrays.equals(expected, Files.readAllBytes(file("workfashion-state.json").toPath())), "State changed or disappeared during upgrade");
         check(Arrays.equals(expected, Files.readAllBytes(file("before-restore.json").toPath())), "Safety backup changed or disappeared during upgrade");
         check(Arrays.equals(ATTACHMENT, Files.readAllBytes(file(DOCUMENT).toPath())), "Attachment changed or disappeared during upgrade");
@@ -70,10 +79,10 @@ public class UpgradeRetentionInstrumentation extends Instrumentation {
         try {
             if ("seed".equals(phase)) {
                 seed();
-                result.putString("stream", "WFAG_UPGRADE_SEEDED: synthetic state, backup, document and shared access preferences in 3.7.7\n");
+                result.putString("stream", "WFAG_UPGRADE_SEEDED: synthetic state, backup, document and shared access preferences in version code " + baselineCode + "\n");
             } else if ("verify".equals(phase)) {
                 verify();
-                result.putString("stream", "WFAG_UPGRADE_RETAINED: actual signed 3.7.7 to 3.7.8 install-r preserved state, manual hours, backup, document, access preferences and application UID\n");
+                result.putString("stream", "WFAG_UPGRADE_RETAINED: actual signed install-r from code " + baselineCode + " to 40 preserved state, manual hours, pending and picked goods, backup, document, access preferences and application UID\n");
             } else {
                 throw new Exception("Expected seed or verify phase");
             }
